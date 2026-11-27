@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Cache the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ck-tests
+          key: ck-model-${{ hashFiles('src/ck/embed.py') }}
+      - name: Lint
+        run: uvx ruff@0.14.0 check src tests
+      - name: Tests
+        run: uv run --locked --python 3.14 pytest
