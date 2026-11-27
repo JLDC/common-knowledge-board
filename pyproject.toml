@@ -27,6 +27,10 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = "ck"
 
+[tool.uv]
+# Resolve only releases that are at least a week old.
+exclude-newer = "7 days"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 
