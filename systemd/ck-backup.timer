@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily backup of the common-knowledge board
+
+[Timer]
+OnCalendar=*-*-* 04:20
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

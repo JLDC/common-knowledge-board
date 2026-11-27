@@ -1,0 +1,7 @@
+[Unit]
+Description=Back up the common-knowledge board
+
+[Service]
+Type=oneshot
+# Point this at a directory on another disk than the board's.
+ExecStart=%h/.local/bin/ck backup %h/backups/common-knowledge

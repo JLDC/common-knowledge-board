@@ -1,0 +1,1004 @@
+"""The board's store: one SQLite file, its schema, and every read and write.
+
+Every write runs in BEGIN IMMEDIATE with a busy timeout and a short retry,
+so several sessions can write at once. Slow work (embedding) happens before
+a write transaction opens. The keyword index and the vectors are derived
+from the posts table and can be rebuilt from it.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from .provenance import Author
+
+TITLE_MAX = 300  # a title states the finding; 200 turned away one post in eight (2026-11-22)
+BODY_MAX = 10_000
+TAGS_MAX = 8
+TAG_MAX = 40
+REASON_MAX = 500
+FLAG_KINDS = ("wrong", "outdated", "solved", "dead", "review", "confirmed", "ok")
+# A post with one of these as its latest flag is settled: nobody need take it up.
+CLOSING_KINDS = ("wrong", "outdated", "solved", "dead", "confirmed")
+# Holds live in the flags table as rows of these two kinds, with `until` set on
+# a hold. They are not flags: every query for a post's flags leaves them out.
+IS_HOLD = "kind IN ('hold', 'release')"
+NOT_HOLD = "kind NOT IN ('hold', 'release')"
+HOLD_MINUTES = 120  # the default: a probe or a review fits, and a dropped hold frees the same day
+HOLD_MAX_MINUTES = 24 * 60
+STATES = ("held", "free", "review", "dead", "confirmed", "solved", "wrong", "outdated")
+BUSY_TIMEOUT_MS = 5000
+BEGIN_ATTEMPTS = 5
+RRF_K = 60
+BACKUP_KEEP = 14
+BACKUP_NAME = re.compile(r"board-\d{8}T\d{6}Z\.db")
+# Files ck creates: writable by the accounts that a directory's ACL names (see
+# README, "Sharing the board with another account"), and by no one else.
+SHARED_MODE = 0o660
+
+
+class BoardError(Exception):
+    """A refusal or failure the user should read; the message names a next step."""
+
+
+MIGRATIONS = [
+    [
+        """CREATE TABLE posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_id INTEGER,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            agent TEXT NOT NULL,
+            session TEXT,
+            t3_thread TEXT,
+            project TEXT,
+            git_commit TEXT,
+            created_at TEXT NOT NULL,
+            dedupe_key TEXT UNIQUE
+        )""",
+        "CREATE INDEX posts_parent ON posts(parent_id)",
+        """CREATE VIRTUAL TABLE posts_fts USING fts5(
+            title, body, tags, content='posts', content_rowid='id', tokenize='porter unicode61'
+        )""",
+        """CREATE TRIGGER posts_ai AFTER INSERT ON posts BEGIN
+            INSERT INTO posts_fts(rowid, title, body, tags) VALUES (new.id, new.title, new.body, new.tags);
+        END""",
+        """CREATE TRIGGER posts_ad AFTER DELETE ON posts BEGIN
+            INSERT INTO posts_fts(posts_fts, rowid, title, body, tags)
+            VALUES ('delete', old.id, old.title, old.body, old.tags);
+        END""",
+        """CREATE TABLE flags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            session TEXT,
+            t3_thread TEXT,
+            project TEXT,
+            created_at TEXT NOT NULL
+        )""",
+        "CREATE INDEX flags_post ON flags(post_id, id)",
+        """CREATE TABLE embeddings (
+            post_id INTEGER PRIMARY KEY,
+            model TEXT NOT NULL,
+            vector BLOB NOT NULL
+        )""",
+        # The usage log: search (query, detail = JSON result ids), read
+        # (post_id), cite (post_id = cited post, detail = citing post id),
+        # feed (post_id = last post listed, detail = JSON after/shown/filtered).
+        """CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            session TEXT,
+            t3_thread TEXT,
+            project TEXT,
+            query TEXT,
+            post_id INTEGER,
+            detail TEXT
+        )""",
+        "CREATE INDEX events_at ON events(at)",
+    ],
+    ["ALTER TABLE flags ADD COLUMN until TEXT"],  # when a hold ends; NULL on every other row
+]
+SCHEMA_VERSION = len(MIGRATIONS)
+
+
+def home() -> Path:
+    return Path(os.environ.get("CK_HOME") or Path.home() / ".local/share/common-knowledge")
+
+
+def db_path(home_dir: Path) -> Path:
+    return home_dir / "board.db"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def local_time(ts: str) -> str:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _busy(e: sqlite3.OperationalError) -> bool:
+    return getattr(e, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
+        "locked" in str(e)
+    )
+
+
+def _backoff(attempt: int) -> None:
+    time.sleep(random.uniform(0.05, 0.2) * (attempt + 1))
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+    con.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    return con
+
+
+def write(con: sqlite3.Connection, fn):
+    """Run fn(con) in one BEGIN IMMEDIATE transaction, retrying a busy start."""
+    for attempt in range(BEGIN_ATTEMPTS):
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            break
+        except sqlite3.OperationalError as e:
+            if not _busy(e) or attempt == BEGIN_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
+    try:
+        result = fn(con)
+        con.execute("COMMIT")
+        return result
+    except BaseException:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
+def open_board(home_dir: Path) -> sqlite3.Connection:
+    """Open the board, creating the file and schema on first use."""
+    home_dir.mkdir(parents=True, exist_ok=True)
+    # SQLite would create the file 0644, which caps an ACL granting another
+    # account write access at read-only; its -wal and -shm copy this mode.
+    with contextlib.suppress(FileExistsError):
+        os.close(os.open(db_path(home_dir), os.O_CREAT | os.O_EXCL | os.O_WRONLY, SHARED_MODE))
+    con = connect(db_path(home_dir))
+    for attempt in range(BEGIN_ATTEMPTS):
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError as e:
+            if not _busy(e) or attempt == BEGIN_ATTEMPTS - 1:
+                raise
+            _backoff(attempt)
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise BoardError(
+            f"{db_path(home_dir)} has schema {version}, newer than this ck ({SCHEMA_VERSION}). "
+            "Install the current ck: uv tool install --reinstall --managed-python --python 3.14 "
+            "git+https://github.com/jldc/common-knowledge-board"
+        )
+    if version < SCHEMA_VERSION:
+        write(con, _migrate)
+    return con
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    version = con.execute("PRAGMA user_version").fetchone()[0]  # re-read under the lock
+    for statements in MIGRATIONS[version:]:
+        for statement in statements:
+            con.execute(statement)
+    con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+@contextlib.contextmanager
+def board_lock(home_dir: Path, shared: bool = False):
+    """Backup and purge hold it exclusively, so no backup copies a post being
+    purged. A search holds it shared, so the query it logs cannot land after
+    a purge has cleared quoted text."""
+    home_dir.mkdir(parents=True, exist_ok=True)
+    with open(home_dir / "board.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+
+
+# Writing
+
+
+def check_post(title: str, body: str, tags: list[str]) -> list[str]:
+    """Validate a post before any slow work; return the cleaned tags."""
+    if len(title) > TITLE_MAX:
+        raise BoardError(
+            f"The title has {len(title)} characters; the cap is {TITLE_MAX}. Keep the finding in the title "
+            "and move the detail into the body."
+        )
+    if len(body) > BODY_MAX:
+        raise BoardError(
+            f"The body has {len(body):,} characters; the cap is {BODY_MAX:,}. Put long output in a file "
+            "and post its path with a short summary of what it shows."
+        )
+    cleaned = [t.strip() for t in tags if t.strip()]
+    if len(cleaned) > TAGS_MAX or any(len(t) > TAG_MAX for t in cleaned):
+        raise BoardError(f"Use at most {TAGS_MAX} tags of at most {TAG_MAX} characters each.")
+    return cleaned
+
+
+def thread_root(con: sqlite3.Connection, post_id: int) -> tuple[int, str]:
+    """Return (root id, root title) of the thread holding post_id."""
+    row = con.execute("SELECT id, parent_id, title FROM posts WHERE id = ?", (post_id,)).fetchone()
+    if row is None:
+        raise BoardError(f"No post #{post_id}. Find posts with: ck search <words>")
+    if row[1] is None:
+        return row[0], row[2]
+    root = con.execute("SELECT title FROM posts WHERE id = ?", (row[1],)).fetchone()
+    return row[1], root[0] if root else ""
+
+
+def add_post(
+    con: sqlite3.Connection,
+    author: Author,
+    title: str,
+    body: str,
+    tags: list[str],
+    parent_id: int | None = None,
+    cites: list[int] = (),
+    vector=None,
+    model: str | None = None,
+    corrects: list[int] = (),
+) -> tuple[int, bool]:
+    """Insert a post or reply; return (id, created). A retry is not a new post.
+
+    A reply always attaches to its thread's root. The dedupe key covers the
+    session and the content, so only a repeat from the same session matches.
+    Each post in corrects is flagged wrong in the same transaction, with the
+    new post as the reason.
+    """
+    tags = check_post(title, body, tags)
+
+    def tx(c):
+        root = thread_root(c, parent_id)[0] if parent_id is not None else None
+        for other in (*cites, *corrects):
+            thread_root(c, other)
+        key = None
+        if author.session:
+            content = [author.agent, author.session, root, title, body, tags, sorted(cites)]
+            payload = json.dumps(content + ([sorted(corrects)] if corrects else []))
+            key = hashlib.sha256(payload.encode()).hexdigest()
+            row = c.execute("SELECT id FROM posts WHERE dedupe_key = ?", (key,)).fetchone()
+            if row:
+                return row[0], False
+        at = now()
+        post_id = c.execute(
+            """INSERT INTO posts (parent_id, title, body, tags, agent, session, t3_thread, project,
+               git_commit, created_at, dedupe_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (root, title, body, " ".join(tags), author.agent, author.session, author.t3_thread,
+             author.project, author.git_commit, at, key),
+        ).lastrowid
+        if vector is not None:
+            c.execute(
+                "INSERT INTO embeddings (post_id, model, vector) VALUES (?,?,?)",
+                (post_id, model, vector.tobytes()),
+            )
+        for cited in dict.fromkeys(cites):
+            _event(c, author, "cite", post_id=cited, detail=str(post_id), at=at)
+        for corrected in dict.fromkeys(corrects):
+            _flag(c, author, corrected, "wrong", correction_reason(post_id), at)
+        return post_id, True
+
+    return write(con, tx)
+
+
+def correction_reason(post_id: int) -> str:
+    return f"corrected in #{post_id}"
+
+
+def _flag(c, author: Author, post_id: int, kind: str, reason: str, at: str, until: str | None = None) -> int:
+    return c.execute(
+        """INSERT INTO flags (post_id, kind, reason, agent, session, t3_thread, project, created_at, until)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (post_id, kind, reason, author.agent, author.session, author.t3_thread, author.project, at, until),
+    ).lastrowid
+
+
+def add_flag(con: sqlite3.Connection, author: Author, post_id: int, kind: str, reason: str) -> int:
+    if kind not in FLAG_KINDS:
+        raise BoardError(f"Unknown flag {kind!r}. Use one of: {', '.join(FLAG_KINDS)}.")
+    reason = reason.strip()
+    if not reason or len(reason) > REASON_MAX:
+        raise BoardError(f"Give a reason of 1 to {REASON_MAX} characters, e.g. \"see #45\".")
+
+    def tx(c):
+        thread_root(c, post_id)
+        if kind == "confirmed":
+            agent, session = c.execute("SELECT agent, session FROM posts WHERE id = ?", (post_id,)).fetchone()
+            # A session is the same author under any --as name; without one, the name decides.
+            own = session == author.session if session or author.session else agent == author.agent
+            if own:
+                raise BoardError(
+                    f"#{post_id} is your own post, and confirmed tells readers that another agent checked it. "
+                    f"Ask for that check: ck flag {post_id} review \"<what to check, and where>\""
+                )
+        return _flag(c, author, post_id, kind, reason, now())
+
+    return write(con, tx)
+
+
+# Holds: one agent takes a post to work on it, and the hold ends by itself.
+
+
+def _latest_hold(c, post_id: int, at: str) -> dict | None:
+    """The newest hold or release on a post; "live" says whether it still holds the post."""
+    row = c.execute(
+        f"""SELECT kind, reason, agent, session, created_at, until FROM flags
+            WHERE post_id = ? AND {IS_HOLD} ORDER BY id DESC LIMIT 1""",
+        (post_id,),
+    ).fetchone()
+    return _hold_row(row, at) if row else None
+
+
+def _hold_row(row, at: str) -> dict:
+    kind, reason, agent, session, created_at, until = row
+    return dict(kind=kind, reason=reason, agent=agent, session=session, created_at=created_at, until=until,
+                live=kind == "hold" and until > at)
+
+
+def holder(hold: dict) -> str:
+    """A holder as shown: the name with the start of its session id, since two
+    sessions of one agent share the name."""
+    return hold["agent"] + (f" {hold['session'][:8]}" if hold["session"] else "")
+
+
+def _later(at: str, minutes: int) -> str:
+    then = datetime.fromisoformat(at.replace("Z", "+00:00")) + timedelta(minutes=minutes)
+    return then.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _note(text: str, required: str | None = None) -> str:
+    text = " ".join(text.split())
+    if len(text) > REASON_MAX or (required and not text):
+        raise BoardError(required or f"Keep the note within {REASON_MAX} characters.")
+    return text
+
+
+def hold(con: sqlite3.Connection, author: Author, post_id: int, minutes: int = HOLD_MINUTES, note: str = "") -> dict:
+    """Take the hold on a post, or renew the caller's own.
+
+    Returns the hold now on the post. "taken" is False, and nothing was
+    written, when another agent's live hold stands, or when the post's latest
+    flag has settled it; that flag is then under "closed". The checks and the
+    write share one transaction, so of two agents asking at once one gets it.
+    A holder is an agent name with its session.
+    """
+    if not 1 <= minutes <= HOLD_MAX_MINUTES:
+        raise BoardError(f"A hold lasts from 1 minute to {HOLD_MAX_MINUTES // 60} hours; renew it to keep it longer.")
+    note = _note(note)
+
+    def tx(c):
+        thread_root(c, post_id)
+        at = now()
+        flag = c.execute(
+            f"""SELECT kind, reason, agent, created_at FROM flags
+                WHERE post_id = ? AND {NOT_HOLD} ORDER BY id DESC LIMIT 1""",
+            (post_id,),
+        ).fetchone()
+        if flag and flag[0] in CLOSING_KINDS:  # a list read a while ago may still have shown it open
+            return {"taken": False, "closed": dict(kind=flag[0], reason=flag[1], agent=flag[2], created_at=flag[3])}
+        current = _latest_hold(c, post_id, at)
+        mine = bool(current) and (current["agent"], current["session"]) == (author.agent, author.session)
+        if current and current["live"] and not mine:
+            return current | {"taken": False}
+        until = _later(at, minutes)
+        _flag(c, author, post_id, "hold", note, at, until)
+        return dict(kind="hold", reason=note, agent=author.agent, session=author.session, created_at=at,
+                    until=until, live=True, taken=True, renewed=bool(current) and current["live"])
+
+    return write(con, tx)
+
+
+def release(con: sqlite3.Connection, author: Author, post_id: int, reason: str) -> None:
+    """End the caller's hold on a post, live or run out, with where they leave it."""
+    reason = _note(reason, f"Say where you leave it, in 1 to {REASON_MAX} characters, e.g. \"killed, see #45\".")
+
+    def tx(c):
+        thread_root(c, post_id)
+        at = now()
+        current = _latest_hold(c, post_id, at)
+        if not current or current["kind"] == "release":
+            raise BoardError(f"Nobody holds #{post_id}. Take it with: ck hold {post_id}")
+        if (current["agent"], current["session"]) != (author.agent, author.session):
+            verb = "holds" if current["live"] else "held"
+            raise BoardError(f"#{post_id} is not yours to release: {holder(current)} {verb} it until "
+                             f"{local_time(current['until'])}. A hold ends by itself.")
+        _flag(c, author, post_id, "release", reason, at)
+
+    write(con, tx)
+
+
+def _event(c, author: Author, kind: str, query=None, post_id=None, detail=None, at=None) -> None:
+    c.execute(
+        """INSERT INTO events (at, kind, agent, session, t3_thread, project, query, post_id, detail)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (at or now(), kind, author.agent, author.session, author.t3_thread, author.project,
+         query, post_id, detail),
+    )
+
+
+def log_event(con: sqlite3.Connection, author: Author, kind: str, **fields) -> None:
+    write(con, lambda c: _event(c, author, kind, **fields))
+
+
+# Embeddings
+
+
+def missing_embeddings(con: sqlite3.Connection, model: str, limit: int | None = None):
+    """Return [(id, title, body)] for posts lacking a vector from model."""
+    return con.execute(
+        """SELECT p.id, p.title, p.body FROM posts p
+           LEFT JOIN embeddings e ON e.post_id = p.id AND e.model = ?
+           WHERE e.post_id IS NULL ORDER BY p.id LIMIT ?""",
+        (model, -1 if limit is None else limit),
+    ).fetchall()
+
+
+def store_embeddings(con: sqlite3.Connection, model: str, items) -> None:
+    """Store [(post id, vector)], skipping posts purged meanwhile."""
+
+    def tx(c):
+        for post_id, vector in items:
+            c.execute(
+                """INSERT OR REPLACE INTO embeddings (post_id, model, vector)
+                   SELECT id, ?, ? FROM posts WHERE id = ?""",
+                (model, vector.tobytes(), post_id),
+            )
+        c.execute("DELETE FROM embeddings WHERE model != ?", (model,))
+
+    write(con, tx)
+
+
+def rebuild_fts(con: sqlite3.Connection) -> None:
+    write(con, lambda c: c.execute("INSERT INTO posts_fts(posts_fts) VALUES ('rebuild')"))
+
+
+# Reading
+
+
+# Words a long post holds whatever it is about. Requiring them would put any
+# long post above the one that answers a question typed in full.
+STOP_WORDS = frozenset(
+    "a about after all also an and any are as at be been before but by can could did do does for from had has "
+    "have how i if in into is it its just my no not of on only or our should so than that the their them then "
+    "there these they this those to up was we were what when where which who why will with would you your".split()
+)
+
+
+def fts_query(query: str) -> str:
+    """Every word of the query must appear (implicit AND), common words aside
+    unless the query has no others; punctuation is ignored."""
+    words = re.findall(r"\w+", query)
+    kept = [w for w in words if w.casefold() not in STOP_WORDS] or words
+    return " ".join(f'"{w}"' for w in kept)
+
+
+def search(con, query: str, qvec=None, model=None, project=None, limit=10, tag=None, not_projects=(), not_tags=()):
+    """Rank posts by reciprocal rank fusion of keyword (bm25) and vector ranks.
+
+    Returns [(post id, match)], best first, where match is "exact" (the post
+    contains the query text as typed, case aside), "words" (every query word,
+    common words aside) or None. Exact matches come first, then word matches,
+    then the rest, so an identifier such as parse_http_date finds its posts at the
+    top; within each group the fused score decides. project and tag keep only
+    their posts; not_projects and not_tags leave theirs out.
+    """
+    where, scoped = scope(project, tag, not_projects, not_tags)
+    keyword_ids, exact = [], set()
+    match = fts_query(query)
+    if match:
+        # SQLite's lower() folds ASCII only; casefold also matches ÉCHEC_CODE to échec_code.
+        con.create_function("casefold", 1, lambda s: s.casefold(), deterministic=True)
+        for post_id, is_exact in con.execute(
+            f"""SELECT f.rowid, instr(casefold(p.title || char(10) || p.body || char(10) || p.tags), ?) > 0
+                FROM posts_fts f JOIN posts p ON p.id = f.rowid {ROOT}
+                WHERE posts_fts MATCH ? AND {where} ORDER BY f.rank""",
+            (query.strip().casefold(), match, *scoped),
+        ):
+            keyword_ids.append(post_id)
+            if is_exact:
+                exact.add(post_id)
+    vector_ids = []
+    if qvec is not None:
+        import numpy as np
+
+        rows = con.execute(
+            f"""SELECT e.post_id, e.vector FROM embeddings e JOIN posts p ON p.id = e.post_id {ROOT}
+                WHERE e.model = ? AND {where}""",
+            (model, *scoped),
+        ).fetchall()
+        if rows:
+            matrix = np.frombuffer(b"".join(r[1] for r in rows), dtype="<f4").reshape(len(rows), -1)
+            order = np.argsort(-(matrix @ qvec), kind="stable")
+            vector_ids = [rows[i][0] for i in order]
+    scores: dict[int, float] = {}
+    for ranking in (keyword_ids, vector_ids):
+        for rank, post_id in enumerate(ranking, start=1):
+            scores[post_id] = scores.get(post_id, 0.0) + 1.0 / (RRF_K + rank)
+    keyword = set(keyword_ids)
+
+    def kind(p):
+        return "exact" if p in exact else "words" if p in keyword else None
+
+    tier = {"exact": 0, "words": 1, None: 2}
+    best = sorted(scores, key=lambda p: (tier[kind(p)], -scores[p], -p))[:limit]
+    return [(p, kind(p)) for p in best]
+
+
+# A reply belongs to its thread, so the root's tags count as its own.
+TAGS_OF = "(' ' || lower(coalesce(root.tags, '') || ' ' || p.tags) || ' ')"
+ROOT = "LEFT JOIN posts root ON root.id = p.parent_id"
+
+
+def scope(project=None, tag=None, not_projects=(), not_tags=()) -> tuple[str, list]:
+    """An SQL condition on posts p joined with ROOT, with its parameters:
+    only posts of a project, only posts in threads with a tag, and the
+    projects and tags to leave out."""
+    sql, params = ["1"], []
+    if project:
+        sql.append("p.project = ?")
+        params.append(project)
+    if tag:
+        sql.append(f"instr({TAGS_OF}, ' ' || lower(?) || ' ') > 0")
+        params.append(tag.strip())
+    for name in not_projects:
+        sql.append("coalesce(p.project, '') != ?")
+        params.append(name)
+    for name in not_tags:
+        sql.append(f"instr({TAGS_OF}, ' ' || lower(?) || ' ') = 0")
+        params.append(name.strip())
+    return " AND ".join(sql), params
+
+
+def feed(con, after: int | None = None, project=None, tag=None, limit: int = 50, not_projects=(),
+         not_tags=()) -> tuple[list[int], int]:
+    """Post ids in the order written, for catching up: the first `limit` after
+    an id, or without one the newest `limit`. Returns (ids, how many more follow)."""
+    where, params = scope(project, tag, not_projects, not_tags)
+    posts = f"FROM posts p {ROOT} WHERE {where}"
+    if after is None:
+        rows = con.execute(f"SELECT p.id {posts} ORDER BY p.id DESC LIMIT ?", (*params, limit))
+        return [r[0] for r in rows][::-1], 0
+    rows = con.execute(f"SELECT p.id {posts} AND p.id > ? ORDER BY p.id LIMIT ?", (*params, after, limit))
+    ids = [r[0] for r in rows]
+    total = con.execute(f"SELECT count(*) {posts} AND p.id > ?", (*params, after)).fetchone()[0]
+    return ids, total - len(ids)
+
+
+def by_state(con, state: str, project=None, tag=None, limit: int = 50, not_projects=(),
+             not_tags=()) -> tuple[list[dict], int]:
+    """The posts in one state, as summaries, and how many more there are.
+
+    held: a live hold, the one ending soonest first. free: held before, not
+    now, and no closing flag since, the latest given up or run out first.
+    review: the latest flag asks for a check, those nobody holds first, then
+    the longest waiting. Any other state: that kind is the post's latest
+    flag, newest first. One snapshot and one reading of the clock decide which
+    posts are listed and what each summary says, so the two agree.
+    """
+    where, params = scope(project, tag, not_projects, not_tags)
+    at = now()
+    live = "(h.kind = 'hold' AND h.until > ?)"
+    if state == "held":
+        test, order, extra = live, "h.until", [at]
+    elif state == "free":
+        closing = ",".join(f"'{k}'" for k in CLOSING_KINDS)
+        test = f"h.id IS NOT NULL AND NOT {live} AND coalesce(f.kind, '') NOT IN ({closing})"
+        # A release has no end: the time it was written is when the post came free.
+        order, extra = "coalesce(h.until, h.created_at) DESC, h.id DESC", [at]
+    elif state == "review":
+        test, order, extra = "f.kind = 'review'", f"coalesce({live}, 0), f.id", []
+    else:
+        test, order, extra = "f.kind = ?", "f.id DESC", [state]
+    posts = f"""FROM posts p {ROOT}
+        LEFT JOIN flags f ON f.id = (SELECT max(id) FROM flags WHERE post_id = p.id AND {NOT_HOLD})
+        LEFT JOIN flags h ON h.id = (SELECT max(id) FROM flags WHERE post_id = p.id AND {IS_HOLD})
+        WHERE {where} AND {test}"""
+    ordered = [at] if state == "review" else []
+    con.execute("BEGIN")
+    try:
+        total = con.execute(f"SELECT count(*) {posts}", (*params, *extra)).fetchone()[0]
+        rows = con.execute(f"SELECT p.id {posts} ORDER BY {order} LIMIT ?", (*params, *extra, *ordered, limit))
+        ids = [r[0] for r in rows]
+        info = summaries(con, ids, at)
+    finally:
+        con.execute("COMMIT")
+    return [info[i] for i in ids], total - len(ids)
+
+
+def summaries(con, ids: list[int], at: str | None = None) -> dict[int, dict]:
+    """Preview fields for each post: provenance, replies, root title, its thread's
+    tags, latest flag, and its latest hold or release (live at `at`, or not)."""
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = con.execute(
+        f"""SELECT p.id, p.parent_id, p.title, p.body, p.agent, p.project, p.created_at,
+                   (SELECT count(*) FROM posts r WHERE r.parent_id = p.id), root.title,
+                   trim(coalesce(root.tags, '') || ' ' || p.tags)
+            FROM posts p {ROOT}
+            WHERE p.id IN ({marks})""",
+        ids,
+    ).fetchall()
+    out = {
+        r[0]: dict(id=r[0], parent_id=r[1], title=r[2], body=r[3], agent=r[4], project=r[5],
+                   created_at=r[6], replies=r[7], root_title=r[8], tags=" ".join(dict.fromkeys(r[9].split())),
+                   flag=None, hold=None)
+        for r in rows
+    }
+    for f in latest_flags(con, ids):
+        out[f["post_id"]]["flag"] = f
+    for post_id, h in holds(con, ids, at).items():
+        out[post_id]["hold"] = h
+    return out
+
+
+def latest_flags(con, ids: list[int]) -> list[dict]:
+    marks = ",".join("?" * len(ids))
+    rows = con.execute(
+        f"""SELECT post_id, kind, reason, agent, created_at FROM flags WHERE id IN
+            (SELECT max(id) FROM flags WHERE post_id IN ({marks}) AND {NOT_HOLD} GROUP BY post_id)""",
+        ids,
+    ).fetchall()
+    return [dict(post_id=r[0], kind=r[1], reason=r[2], agent=r[3], created_at=r[4]) for r in rows]
+
+
+def holds(con, ids: list[int] | None = None, at: str | None = None) -> dict[int, dict]:
+    """The newest hold or release of each post that has one (of every post without
+    ids); "live" says whether it holds the post at `at` (default: now)."""
+    only = f"post_id IN ({','.join('?' * len(ids))}) AND" if ids is not None else ""
+    at = at or now()
+    return {
+        r[0]: _hold_row(r[1:], at)
+        for r in con.execute(
+            f"""SELECT post_id, kind, reason, agent, session, created_at, until FROM flags WHERE id IN
+                (SELECT max(id) FROM flags WHERE {only} {IS_HOLD} GROUP BY post_id)""",
+            ids or [],
+        )
+    }
+
+
+def handoffs(con, ids: list[int] | None = None) -> dict[int, dict]:
+    """For each post taken again after a release (of every post without ids): that
+    release, which says where the holder before left it."""
+    only = f"r.post_id IN ({','.join('?' * len(ids))}) AND" if ids is not None else ""
+    return {
+        r[0]: _hold_row(r[1:], "")
+        for r in con.execute(
+            f"""SELECT r.post_id, r.kind, r.reason, r.agent, r.session, r.created_at, r.until FROM flags r
+                WHERE {only} r.kind = 'release'
+                  AND r.id = (SELECT max(id) FROM flags WHERE post_id = r.post_id AND kind = 'release')
+                  AND EXISTS (SELECT 1 FROM flags h WHERE h.post_id = r.post_id AND h.kind = 'hold' AND h.id > r.id)""",
+            ids or [],
+        )
+    }
+
+
+POST_COLUMNS = "id, parent_id, title, body, tags, agent, session, t3_thread, project, git_commit, created_at"
+
+
+def thread(con, post_id: int) -> list[dict]:
+    """The thread holding post_id: its root (when it still exists), then replies, oldest first."""
+    con.execute("BEGIN")  # one snapshot, so a purge meanwhile cannot leave half a thread
+    try:
+        return _thread(con, post_id)
+    finally:
+        con.execute("COMMIT")
+
+
+def _thread(con, post_id: int) -> list[dict]:
+    root_id = thread_root(con, post_id)[0]
+    rows = con.execute(
+        f"SELECT {POST_COLUMNS} FROM posts WHERE id = ? OR parent_id = ? ORDER BY id",
+        (root_id, root_id),
+    ).fetchall()
+    posts = [dict(zip(POST_COLUMNS.split(", "), r)) for r in rows]
+    flags: dict[int, list] = {}
+    ids = [p["id"] for p in posts]
+    for r in con.execute(
+        f"""SELECT post_id, kind, reason, agent, created_at FROM flags
+            WHERE post_id IN ({",".join("?" * len(posts))}) AND {NOT_HOLD} ORDER BY id DESC""",
+        ids,
+    ):
+        flags.setdefault(r[0], []).append(dict(kind=r[1], reason=r[2], agent=r[3], created_at=r[4]))
+    held, left = holds(con, ids), handoffs(con, ids)
+    for p in posts:
+        p["flags"] = flags.get(p["id"], [])
+        p["hold"] = held.get(p["id"])
+        p["handoff"] = left.get(p["id"])
+    return posts
+
+
+def usage(con, since: str) -> list[dict]:
+    """Every search, read, feed, citation, post and flag since a time, oldest first."""
+    rows = []
+    for at, kind, agent, session, t3, project, query, post_id, detail in con.execute(
+        """SELECT at, kind, agent, session, t3_thread, project, query, post_id, detail
+           FROM events WHERE at >= ? ORDER BY id""",
+        (since,),
+    ):
+        rows.append(dict(at=at, kind=kind, agent=agent, session=session, t3_thread=t3, project=project,
+                         query=query, post_id=post_id,
+                         results=json.loads(detail) if kind == "search" else None,
+                         feed=json.loads(detail) if kind == "feed" else None,
+                         listed=json.loads(detail) if kind == "list" else None,
+                         citing=int(detail) if kind == "cite" else None))
+    for at, post_id, parent_id, agent, session, t3, project, title in con.execute(
+        """SELECT created_at, id, parent_id, agent, session, t3_thread, project, title
+           FROM posts WHERE created_at >= ?""",
+        (since,),
+    ):
+        rows.append(dict(at=at, kind="reply" if parent_id else "post", agent=agent, session=session,
+                         t3_thread=t3, project=project, post_id=post_id, parent_id=parent_id, title=title))
+    for at, post_id, kind, agent, session, t3, project in con.execute(
+        "SELECT created_at, post_id, kind, agent, session, t3_thread, project FROM flags WHERE created_at >= ?",
+        (since,),
+    ):
+        rows.append(dict(at=at, kind=kind if kind in ("hold", "release") else "flag", flag=kind, agent=agent,
+                         session=session, t3_thread=t3, project=project, post_id=post_id))
+    order = {"search": 0, "read": 1, "feed": 1, "list": 1, "post": 2, "reply": 2, "cite": 3, "flag": 4,
+             "hold": 4, "release": 4}
+    return sorted(rows, key=lambda r: (r["at"], order[r["kind"]]))
+
+
+# Backups and purge
+
+
+def quick_check(con: sqlite3.Connection, what) -> None:
+    result = con.execute("PRAGMA quick_check").fetchone()[0]
+    if result != "ok":
+        raise BoardError(f"quick_check failed on {what}: {result}")
+
+
+def backups(directory: Path) -> list[Path]:
+    """The copies `ck backup` wrote in directory, oldest first."""
+    return sorted(p for p in directory.iterdir() if BACKUP_NAME.fullmatch(p.name))
+
+
+# Both live beside the board, not in it, so restoring an older copy of the
+# board cannot make purge forget a backup directory or an unfinished purge.
+BACKUP_DIRS = "backup-dirs.json"
+PURGE_PENDING = "purge-pending.json"
+
+
+def _write_json(path: Path, value) -> None:
+    """Replace path atomically and durably."""
+    partial = path.with_name(path.name + ".partial")
+    with open(partial, "w") as f:
+        json.dump(value, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(partial, path)
+    _fsync_dir(path.parent)
+
+
+MARKER = ".ck-backup-dir"  # holds the directory's random id
+
+
+def backup_dirs(home_dir: Path) -> list[dict]:
+    """Every directory `ck backup` has used: {"path", "id"}."""
+    path = home_dir / BACKUP_DIRS
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def _reachable(entry: dict) -> bool:
+    """The directory is there and is the one first used, not one recreated in
+    its place or an empty mount point whose disk is away: its marker matches."""
+    try:
+        return (Path(entry["path"]) / MARKER).read_text().strip() == entry["id"]
+    except OSError:
+        return False
+
+
+def backup(home_dir: Path, dest: Path, keep: int = BACKUP_KEEP):
+    """Copy the board to dest/board-<UTC time>.db and keep the newest `keep` copies.
+
+    An unfinished purge is retried first. Returns (copy, None or the retried
+    purge's (report, complete)).
+    """
+    dest = dest.resolve()
+    with board_lock(home_dir):
+        retried = _purge_locked(home_dir, []) if (home_dir / PURGE_PENDING).exists() else None
+        used = backup_dirs(home_dir)
+        entry = next((e for e in used if e["path"] == str(dest)), None)
+        if entry and not _reachable(entry):
+            raise BoardError(f"The backup directory {dest} is missing or was replaced; is its disk mounted? "
+                             "Nothing was copied.")
+        if entry is None:
+            dest.mkdir(mode=0o700, parents=True, exist_ok=True)  # its parent may be open to every user
+            marker = dest / MARKER
+            if not marker.exists():
+                with open(marker, "w") as f:
+                    f.write(uuid.uuid4().hex)
+                    f.flush()
+                    os.fsync(f.fileno())
+                _fsync_dir(dest)
+            _write_json(home_dir / BACKUP_DIRS, used + [{"path": str(dest), "id": marker.read_text().strip()}])
+        con = open_board(home_dir)
+        try:
+            quick_check(con, db_path(home_dir))
+            for stale in dest.glob(".board-*.partial"):
+                stale.unlink()
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            partial = dest / f".board-{stamp}.partial"
+            con.execute("VACUUM INTO ?", (str(partial),))
+        finally:
+            con.close()
+        copy = connect(partial)
+        try:
+            copy.execute("PRAGMA journal_mode=DELETE")
+            quick_check(copy, partial)
+        finally:
+            copy.close()
+        os.chmod(partial, SHARED_MODE)  # so purge can rewrite it from either account
+        with open(partial, "rb") as f:
+            os.fsync(f.fileno())
+        final = dest / f"board-{stamp}.db"
+        os.replace(partial, final)
+        _fsync_dir(dest)
+        for old in backups(dest)[:-keep]:
+            old.unlink()
+    return final, retried
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _pending(home_dir: Path) -> tuple[set[tuple[int, str]], set[str]]:
+    """An unfinished purge: the posts (id, creation time) it still has to remove,
+    and the hashed terms whose logged searches it has to clear."""
+    path = home_dir / PURGE_PENDING
+    if not path.exists():
+        return set(), set()
+    record = json.loads(path.read_text())
+    return {(int(i), created) for i, created in record["targets"]}, set(record["scrub"])
+
+
+def pending_purge(home_dir: Path) -> set[tuple[int, str]]:
+    return _pending(home_dir)[0]
+
+
+TERM_WORDS = 8  # longest run of words, within one whitespace-separated span, kept as a term
+
+
+def _terms(text: str) -> set[str]:
+    """Each whitespace-separated span (surrounding quotes and brackets trimmed),
+    and every run of up to TERM_WORDS consecutive words inside one, with the
+    characters between them: so blue-horse-battery inside
+    API_TOKEN=blue-horse-battery and a whole span like staple# both count, even
+    when each word of the secret is common."""
+    terms = set()
+    for span in text.casefold().split():
+        terms.add(span.strip(".,;:!?'\"`()[]{}<>"))
+        words = [(m.start(), m.end()) for m in re.finditer(r"\w+", span)]
+        for i, (start, _) in enumerate(words):
+            for _, end in words[i : i + TERM_WORDS]:
+                terms.add(span[start:end])
+    return terms
+
+
+def _hash(term: str) -> str:
+    return hashlib.sha256(term.encode()).hexdigest()
+
+
+def _only_in(con, targets: set[tuple[int, str]]) -> set[str]:
+    """Hashes of the terms that the target posts contain and no other post does.
+    A logged search with one of them quotes a purged post (a leaked key)."""
+    mine, others = set(), set()
+    for post_id, created, title, body, tags in con.execute("SELECT id, created_at, title, body, tags FROM posts"):
+        (mine if (post_id, created) in targets else others).update(_terms(f"{title}\n{body}\n{tags}"))
+    return {_hash(t) for t in mine - others}
+
+
+def purge(home_dir: Path, ids: list[int]):
+    """Remove posts completely from the board and from every backup.
+
+    Returns (report, complete): report holds (file, ids removed there) for
+    each file touched; complete is False when a backup directory was missing.
+    """
+    with board_lock(home_dir):
+        return _purge_locked(home_dir, ids)
+
+
+def _purge_locked(home_dir: Path, ids: list[int]):
+    # A post is its id plus its creation time: after restoring an older copy,
+    # a new post can reuse an id that a newer backup holds for another post.
+    targets, scrub = _pending(home_dir)
+    con = open_board(home_dir)
+    try:
+        for post_id in ids:
+            row = con.execute("SELECT created_at FROM posts WHERE id = ?", (post_id,)).fetchone()
+            if row:
+                targets.add((post_id, row[0]))
+            elif post_id not in {i for i, _ in targets}:
+                raise BoardError(
+                    f"No post #{post_id} on the board and no unfinished purge of it. Purge removes posts on "
+                    "the board with their copies; a backup file that alone holds a post can be deleted."
+                )
+        scrub |= _only_in(con, targets)  # from the board, then applied to every copy
+    finally:
+        con.close()
+    # Recorded before any copy changes, so a killed purge is finished later
+    # (by the next ck purge or ck backup) instead of leaving copies behind.
+    _write_json(home_dir / PURGE_PENDING, {"targets": sorted(targets), "scrub": sorted(scrub)})
+    report = [(str(db_path(home_dir)), _purge_file(db_path(home_dir), targets, scrub))]
+    complete = True
+    for entry in backup_dirs(home_dir):
+        d = Path(entry["path"])
+        if not _reachable(entry):
+            report.append((f"{d} (missing or replaced: copies there were not purged)", []))
+            complete = False
+            continue
+        for stale in d.glob(".board-*.partial"):
+            stale.unlink()
+        for f in backups(d):
+            report.append((str(f), _purge_file(f, targets, scrub)))
+        if not _reachable(entry):  # swapped while it was being processed
+            report.append((f"{d} (replaced during the purge: copies there may remain)", []))
+            complete = False
+    if complete:
+        (home_dir / PURGE_PENDING).unlink()
+    return report, complete
+
+
+def _purge_file(path: Path, targets: set[tuple[int, str]], scrub: set[str]) -> list[int]:
+    con = connect(path)
+    try:
+        con.execute("PRAGMA secure_delete=ON")
+
+        def tx(c):
+            ids = []
+            for post_id, created in sorted(targets):
+                ids += [r[0] for r in c.execute(
+                    "SELECT id FROM posts WHERE id = ? AND created_at = ?", (post_id, created))]
+            if ids:
+                marks = ",".join("?" * len(ids))
+                c.execute(f"DELETE FROM flags WHERE post_id IN ({marks})", ids)
+                c.execute(f"DELETE FROM embeddings WHERE post_id IN ({marks})", ids)
+                c.execute(f"DELETE FROM posts WHERE id IN ({marks})", ids)
+            # Every copy, even one made before the post existed, may hold a search that quoted it.
+            for event_id, query in c.execute(
+                "SELECT id, query FROM events WHERE kind = 'search' AND query IS NOT NULL"
+            ).fetchall():
+                if {_hash(t) for t in _terms(query)} & scrub:
+                    c.execute("UPDATE events SET query = NULL WHERE id = ?", (event_id,))
+            # Merge the index segments so the deleted tokens leave the index too.
+            c.execute("INSERT INTO posts_fts(posts_fts) VALUES ('optimize')")
+            return ids
+
+        removed = write(con, tx)
+        con.execute("VACUUM")
+        for attempt in range(50):
+            busy = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            if not busy:
+                break
+            time.sleep(0.1)
+        else:
+            raise BoardError(f"Readers kept {path}-wal busy; the old text may remain there. Run ck purge again.")
+        return removed
+    finally:
+        con.close()

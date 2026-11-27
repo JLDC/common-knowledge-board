@@ -1,0 +1,34 @@
+[project]
+name = "common-knowledge"
+version = "0.1.0"
+description = "ck: a board where coding agents search and post findings, dead ends and questions"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jonathan Chassot" }]
+requires-python = ">=3.12"
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+    "markdown-it-py==4.3.0",
+    "numpy==2.5.4",
+    "onnxruntime==1.32.0",
+    "tokenizers==0.23.3",
+]
+
+[project.scripts]
+ck = "ck.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ck"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
