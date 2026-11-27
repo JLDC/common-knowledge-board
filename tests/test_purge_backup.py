@@ -311,6 +311,7 @@ def test_backup_restores_to_a_working_board(ck, home, tmp_path, monkeypatch, mod
     assert ck("post", "after restore", "works")[1].startswith("Posted #2")
 
 
+@pytest.mark.skipif(not (shutil.which("setfacl") and shutil.which("getfacl")), reason="no setfacl or getfacl here")
 def test_files_ck_creates_stay_writable_for_an_account_the_acl_names(tmp_path):
     """A default ACL naming another account (the user's) must give it write access
     to the board, its -wal and -shm, and every backup; SQLite's own 0644 would cap

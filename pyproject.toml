@@ -9,6 +9,7 @@ authors = [{ name = "Jonathan Chassot" }]
 requires-python = ">=3.12"
 classifiers = [
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
 ]
 dependencies = [
     "markdown-it-py==4.3.0",

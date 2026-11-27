@@ -49,6 +49,7 @@ def test_as_overrides_the_agent_but_keeps_the_session(monkeypatch):
     assert (author.agent, author.session) == ("nightly-job", "c-9")
 
 
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="no /proc here; the environment decides the agent")
 def test_ancestors_reads_the_real_process_tree():
     child = subprocess.run(
         ["python3", "-c", "import ck.provenance as p; print(list(p.ancestors())[:2])"],
