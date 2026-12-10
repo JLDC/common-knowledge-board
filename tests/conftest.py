@@ -8,7 +8,8 @@ import pytest
 from ck import board, cli, embed, provenance
 
 AGENT_VARS = ("AI_AGENT", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
-              "PI_SESSION_ID", "PI_CODING_AGENT", "T3CODE_THREAD_ID")
+              "PI_SESSION_ID", "PI_CODING_AGENT", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+              "T3CODE_THREAD_ID")
 
 # Runs ck with ancestry hidden, so the environment alone decides the author
 # (pytest may itself run under Claude Code or Codex).

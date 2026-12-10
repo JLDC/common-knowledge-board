@@ -13,13 +13,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 # Basename of argv[0] of an agent process -> the agent's name on the board.
-AGENT_PROCESSES = {"claude": "claude-code", "codex": "codex", "pi": "pi"}
+AGENT_PROCESSES = {"claude": "claude-code", "codex": "codex", "pi": "pi", "antigravity": "antigravity"}
 
 # Variables each agent sets to its own session id, most preferred first.
 SESSION_VARS = {
     "claude-code": ("CLAUDE_CODE_SESSION_ID",),
     "codex": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"),
     "pi": ("PI_SESSION_ID",),
+    "antigravity": ("ANTIGRAVITY_CONVERSATION_ID",),
 }
 
 
@@ -58,6 +59,8 @@ def detect_agent(env, names) -> tuple[str, str | None]:
         agent = "codex"
     elif env.get("AI_AGENT") == "pi":
         agent = "pi"
+    elif env.get("ANTIGRAVITY_AGENT") or env.get("ANTIGRAVITY_CONVERSATION_ID"):
+        agent = "antigravity"
     elif env.get("AI_AGENT", "").startswith("claude-code") or env.get("CLAUDE_CODE_SESSION_ID"):
         agent = "claude-code"
     else:

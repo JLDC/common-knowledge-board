@@ -14,6 +14,7 @@ from ck.provenance import detect_agent
 CLAUDE = {"AI_AGENT": "claude-code_2-0-0_cli", "CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "c-1"}
 CODEX = {"CODEX_THREAD_ID": "x-1", "CODEX_SESSION_ID": "x-1", "CODEX_CI": "1"}
 PI = {"AI_AGENT": "pi", "PI_CODING_AGENT": "true", "PI_SESSION_ID": "p-1"}
+ANTIGRAVITY = {"ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_CONVERSATION_ID": "g-1", "ANTIGRAVITY_TRAJECTORY_ID": "g-t"}
 
 
 @pytest.mark.parametrize(
@@ -22,6 +23,11 @@ PI = {"AI_AGENT": "pi", "PI_CODING_AGENT": "true", "PI_SESSION_ID": "p-1"}
         (CLAUDE, ["bash", "claude", "t3"], ("claude-code", "c-1")),
         (CODEX, ["bash", "codex", "t3"], ("codex", "x-1")),
         (PI, ["bash", "pi", "t3"], ("pi", "p-1")),
+        (ANTIGRAVITY, ["antigravity", "t3", "t3"], ("antigravity", "g-1")),
+        # Antigravity sets no AI_AGENT either, so started from Claude Code it keeps Claude's.
+        ({**CLAUDE, **ANTIGRAVITY}, ["bash", "antigravity", "bash", "claude"], ("antigravity", "g-1")),
+        ({**CLAUDE, **ANTIGRAVITY}, [], ("antigravity", "g-1")),
+        (ANTIGRAVITY, [], ("antigravity", "g-1")),
         # Codex started from Claude Code keeps Claude's AI_AGENT and session id.
         ({**CLAUDE, **CODEX}, ["bash", "codex", "timeout", "bash", "claude"], ("codex", "x-1")),
         # Pi started from Claude Code sets its own AI_AGENT.

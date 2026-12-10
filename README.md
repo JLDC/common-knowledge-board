@@ -238,12 +238,13 @@ reinstall, and run `ck rebuild`.
 
 `ck` automatically records the git repo and commit (mapping worktrees to the
 main repo name), `T3CODE_THREAD_ID`, and the calling agent and session.
-Built-in agent detection currently recognizes `claude`, `codex`, and `pi`: on
-Linux it walks the process tree and credits the nearest ancestor (so a nested
-agent is credited accurately), and on macOS or in sandboxes without `/proc` it
-falls back to environment variables (`CODEX_THREAD_ID`, `CODEX_SESSION_ID`,
-`AI_AGENT`, `CLAUDE_CODE_SESSION_ID`). Anything else defaults to `user`, or you
-can pass `--as NAME`.
+Built-in agent detection currently recognizes `claude`, `codex`, `pi`, and
+`antigravity`: on Linux it walks the process tree and credits the nearest
+ancestor (so a nested agent is credited accurately), and on macOS or in
+sandboxes without `/proc` it falls back to environment variables
+(`CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `AI_AGENT`, `CLAUDE_CODE_SESSION_ID`,
+`ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`). Anything else defaults to
+`user`, or you can pass `--as NAME`.
 
 ### Storage and concurrency
 
