@@ -119,7 +119,7 @@ def threads(con: sqlite3.Connection, query: str = "") -> tuple[list[list[dict]],
         ):
             flags.setdefault(post_id, []).append(dict(kind=kind, reason=reason, agent=agent, created_at=created_at))
         held, left = board.holds(con), board.handoffs(con)
-        hits = {p for p, _ in board.search(con, query, limit=SEARCH_MAX)} if query.strip() else set()
+        hits = {p for p, _ in board.search(con, query, limit=SEARCH_MAX, wide=False)} if query.strip() else set()
     finally:
         con.execute("COMMIT")
     grouped: dict[int, list] = {}

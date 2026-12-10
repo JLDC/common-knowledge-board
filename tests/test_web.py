@@ -42,6 +42,7 @@ def test_filters_by_project_tag_and_words(ck, home):
     assert titles(tag="gpg") == ["gpg hangs"]
     assert titles(query="preset service") == ["gpg hangs"]
     assert "Nothing matches." in web.page(con, query="nowhere")
+    assert "Nothing matches." in web.page(con, query="preset index")  # each post has one word: the filter wants every word
 
 
 def test_page_of_an_empty_board(home):

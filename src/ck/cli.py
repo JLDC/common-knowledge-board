@@ -172,8 +172,15 @@ def _search(args, home) -> int:
             qvec = embedder.embed([args.query])[0]
         except Exception as e:
             warn(f"semantic search is off for this query: {e}")
-    threads = board.search_threads(con, args.query, qvec, embed.MODEL_ID, args.project, args.limit, args.tag,
-                                   args.not_project, args.not_tag)
+    # Decided once and ranked in one snapshot, so a post landing meanwhile cannot rank one
+    # way and print the other.
+    con.execute("BEGIN")
+    try:
+        wide = board.widened(con, args.query, args.project, args.tag, args.not_project, args.not_tag)
+        threads = board.search_threads(con, args.query, qvec, embed.MODEL_ID, args.project, args.limit, args.tag,
+                                       args.not_project, args.not_tag, wide)
+    finally:
+        con.execute("COMMIT")
     info = board.summaries(con, [post_id for hits in threads for post_id, _ in hits])
     results = []  # per thread: its best post, that post's match, the others to name, how many more there are
     for hits in threads:
@@ -204,7 +211,10 @@ def _search(args, home) -> int:
 
     keyword = [r for r in results if r[1]]
     snippet = board.snippets(con, args.query, [p["id"] for p, _, _, _ in keyword])
-    for p, match, others, more in keyword:
+    here = " here" if args.project or args.tag or args.not_project or args.not_tag else ""
+
+    def hit(p: dict, match: str, others: list[dict], more: int) -> None:
+        """A post with the query's words: three lines, four with others in its thread."""
         meta = [p["project"] or "no project", p["agent"], age(p["created_at"])]
         if p["parent_id"]:
             meta.insert(0, f"reply to #{p['parent_id']}")
@@ -225,14 +235,9 @@ def _search(args, home) -> int:
         out(f"    {matched_part(p['body'], args.query if match == 'exact' else None, snippet.get(p['id']))}")
         if others:
             out(f"    also in this thread: {also(others, more)}")
-    meaning = [r for r in results if not r[1]]
-    if meaning:
-        here = " here" if args.project or args.tag or args.not_project or args.not_tag else ""
-        if keyword:
-            print("\nClosest in meaning (missing one or more query words):")
-        else:
-            print(f"No post{here} contains every word of the query. Closest in meaning (may be unrelated):")
-    for p, _, others, more in meaning:
+
+    def line(p: dict, others: list[dict], more: int) -> None:
+        """A post without every query word: one line, and the words it has when the search was widened."""
         parts = [f"#{p['id']}", p["project"] or "no project", age(p["created_at"])]
         if p["parent_id"]:
             parts.insert(1, f"in #{p['parent_id']}")
@@ -252,6 +257,39 @@ def _search(args, home) -> int:
         else:
             parts.append(one_line(p["title"], LINE_TITLE))
         out(" · ".join(parts))
+        if p["id"] in partial:
+            out(f"    has some words · {matched_part(p['body'], None, partial[p['id']])}")
+
+    partial = {}
+    if not wide:  # posts with every word first, then the rest under a heading
+        for p, match, others, more in keyword:
+            hit(p, match, others, more)
+        meaning = [r for r in results if not r[1]]
+        if meaning:
+            if keyword:
+                print("\nClosest in meaning (missing one or more query words):")
+            else:
+                print(f"No post{here} contains every word of the query. Closest in meaning (may be unrelated):")
+        for p, _, others, more in meaning:
+            line(p, others, more)
+    else:  # in ranking order: posts that contain the query first, then any word and meaning together
+        partial = board.snippets(con, args.query, [p["id"] for p, match, _, _ in results if not match], any_word=True)
+        exact = [r for r in results if r[1] == "exact"]
+        rest = [r for r in results if r[1] != "exact"]
+        for p, match, others, more in exact:
+            hit(p, match, others, more)
+        if rest:
+            if len(args.query.split()) > board.LONG_QUERY:
+                print(("\n" if exact else "") + "Posts with the query's words or close in meaning "
+                      "(a long query need not match every word):")
+            else:
+                print(f"No post{here} contains every word of the query. Posts with some of its words, "
+                      "or close in meaning:")
+        for p, match, others, more in rest:
+            if match:
+                hit(p, match, others, more)
+            else:
+                line(p, others, more)
     print()
     print("Open one: ck read <id>. When a post helps, cite it with --cites <id> on your next post or reply.")
     print("Narrow it: -p PROJECT or -t TAG keeps one; --not-project NAME or --not-tag TAG leaves one out.")
@@ -793,7 +831,9 @@ def parser() -> argparse.ArgumentParser:
                                    "of the query come first (exact identifiers, error strings; common words such as "
                                    "\"the\" or \"not\" are not required), each with the part of its text that matched. "
                                    "Then, under a heading and on one line each, the closest in meaning: they lack a "
-                                   "query word and may be unrelated. A thread shows once, under its best-ranked post, "
+                                   "query word and may be unrelated. A query of more than six words, or one no post "
+                                   "holds every word of, ranks by any of its words and by meaning together, after the "
+                                   "posts that contain it as typed. A thread shows once, under its best-ranked post, "
                                    "and names its other posts that ranked.")
     s.add_argument("query")
     s.add_argument("-n", "--limit", type=limit(50), default=10, metavar="N", help="number of threads, 1-50 (default 10)")

@@ -484,30 +484,80 @@ STOP_WORDS = frozenset(
 )
 
 
+LONG_QUERY = 6  # whitespace-separated parts; a longer query is a question typed in full
+ANY_LIMIT = 1000  # posts the keyword half takes, best first, when it asks for any word
+ANY_WEIGHT = 4  # a long query's keyword rank counts this many times its meaning rank
+SEMANTIC_SLOT = 3  # in a widened search the closest in meaning ranks no lower than this,
+SEMANTIC_REACH = 10  # if it ranks within this many anyway
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _words(query: str) -> list[str]:
+    """The query's words, common words aside unless it has no others; punctuation is ignored."""
+    words = re.findall(r"\w+", query)
+    return [w for w in words if w.casefold() not in STOP_WORDS] or words
+
+
 def fts_query(query: str) -> str:
     """Every word of the query must appear (implicit AND), common words aside
     unless the query has no others; punctuation is ignored."""
-    words = re.findall(r"\w+", query)
-    kept = [w for w in words if w.casefold() not in STOP_WORDS] or words
-    return " ".join(f'"{w}"' for w in kept)
+    return " ".join(f'"{w}"' for w in _words(query))
 
 
-def search(con, query: str, qvec=None, model=None, project=None, limit=10, tag=None, not_projects=(), not_tags=()):
+def fts_any_query(query: str) -> str:
+    """Any word of the query may appear (OR), with the same words as fts_query; a word
+    repeated in another ASCII case is asked once, any other repeat counts twice."""
+    first = {}
+    for w in _words(query):
+        # ASCII case only: the index keeps some spellings apart that Python's case folding
+        # joins (Straße and Strasse, Georgian capitals), so both stay.
+        first.setdefault(w.translate(ASCII_LOWER), w)
+    return " OR ".join(f'"{w}"' for w in first.values())
+
+
+def _matches(con, match: str, where: str, scoped: list) -> bool:
+    return con.execute(
+        f"SELECT 1 FROM posts_fts f JOIN posts p ON p.id = f.rowid {ROOT} WHERE posts_fts MATCH ? AND {where} LIMIT 1",
+        (match, *scoped),
+    ).fetchone() is not None
+
+
+def widened(con, query: str, project=None, tag=None, not_projects=(), not_tags=()) -> bool:
+    """Whether the keyword half asks for any word of the query instead of every word.
+
+    It does for a long query (more than LONG_QUERY parts: a question typed in full
+    rarely has all its words in one post, and the posts that do are mostly long logs),
+    and for a short one that no post holds every word of, when a post holds one of them.
+    A short query that matches keeps the every-word ranking, which identifiers need."""
+    where, scoped = scope(project, tag, not_projects, not_tags)
+    if not fts_query(query):
+        return False
+    if len(query.split()) <= LONG_QUERY and _matches(con, fts_query(query), where, scoped):
+        return False
+    return _matches(con, fts_any_query(query), where, scoped)
+
+
+def search(con, query: str, qvec=None, model=None, project=None, limit=10, tag=None, not_projects=(), not_tags=(),
+           wide=None):
     """Rank posts by reciprocal rank fusion of keyword (bm25) and vector ranks.
 
     Returns [(post id, match)], best first, where match is "exact" (the post
     contains the query text as typed, case aside), "words" (every query word,
     common words aside) or None. Exact matches come first, then word matches,
     then the rest, so an identifier such as parse_http_date finds its posts at the
-    top; within each group the fused score decides. project and tag keep only
-    their posts; not_projects and not_tags leave theirs out.
+    top; within each group the fused score decides. A widened search (see
+    widened) ranks by any query word instead: exact matches still come first,
+    then everything else by the fused score, in which a long query's keyword
+    rank weighs ANY_WEIGHT times its meaning rank. project and tag keep only
+    their posts; not_projects and not_tags leave theirs out. wide, when given,
+    is that decision made by the caller (False keeps every word required).
     """
-    ranking = _ranked(con, query, qvec, model, project, tag, not_projects, not_tags)
+    ranking = _ranked(con, query, qvec, model, project, tag, not_projects, not_tags, wide)
     return [(post_id, match) for post_id, _, match in ranking[:limit]]
 
 
 def search_threads(con, query: str, qvec=None, model=None, project=None, limit=10, tag=None, not_projects=(),
-                   not_tags=()) -> list[list[tuple[int, str | None]]]:
+                   not_tags=(), wide=None) -> list[list[tuple[int, str | None]]]:
     """The same ranking as search, with one entry per thread.
 
     Returns the best `limit` threads, best first. Each is its posts as
@@ -515,7 +565,7 @@ def search_threads(con, query: str, qvec=None, model=None, project=None, limit=1
     post of that thread ranked above the best post of the first thread left out.
     """
     threads: dict[int, list] = {}
-    for post_id, root_id, match in _ranked(con, query, qvec, model, project, tag, not_projects, not_tags):
+    for post_id, root_id, match in _ranked(con, query, qvec, model, project, tag, not_projects, not_tags, wide):
         if root_id not in threads:
             if len(threads) == limit:
                 break
@@ -524,11 +574,14 @@ def search_threads(con, query: str, qvec=None, model=None, project=None, limit=1
     return list(threads.values())
 
 
-def _ranked(con, query: str, qvec, model, project, tag, not_projects, not_tags) -> list[tuple[int, int, str | None]]:
+def _ranked(con, query: str, qvec, model, project, tag, not_projects, not_tags,
+            wide=None) -> list[tuple[int, int, str | None]]:
     """Every post the query reaches as (post id, id of its thread's first post, match), best first."""
     where, scoped = scope(project, tag, not_projects, not_tags)
     keyword_ids, exact, root_of = [], set(), {}
     match = fts_query(query)
+    if wide is None:
+        wide = widened(con, query, project, tag, not_projects, not_tags)
     if match:
         # SQLite's lower() folds ASCII only; casefold also matches ÉCHEC_CODE to échec_code.
         con.create_function("casefold", 1, lambda s: s.casefold(), deterministic=True)
@@ -543,6 +596,15 @@ def _ranked(con, query: str, qvec, model, project, tag, not_projects, not_tags) 
             root_of[post_id] = root_id
             if is_exact:
                 exact.add(post_id)
+    any_ids = []
+    if wide and match:
+        for post_id, root_id in con.execute(
+            f"""SELECT f.rowid, coalesce(p.parent_id, p.id) FROM posts_fts f JOIN posts p ON p.id = f.rowid {ROOT}
+                WHERE posts_fts MATCH ? AND {where} ORDER BY f.rank LIMIT {ANY_LIMIT}""",
+            (fts_any_query(query), *scoped),
+        ):
+            any_ids.append(post_id)
+            root_of[post_id] = root_id
     vector_ids = []
     if qvec is not None:
         import numpy as np
@@ -567,9 +629,26 @@ def _ranked(con, query: str, qvec, model, project, tag, not_projects, not_tags) 
     def kind(p):
         return "exact" if p in exact else "words" if p in keyword else None
 
-    tier = {"exact": 0, "words": 1, None: 2}
-    best = sorted(scores, key=lambda p: (tier[kind(p)], -scores[p], -p))
-    return [(p, root_of[p], kind(p)) for p in best]
+    if not wide:
+        tier = {"exact": 0, "words": 1, None: 2}
+        best = sorted(scores, key=lambda p: (tier[kind(p)], -scores[p], -p))
+        return [(p, root_of[p], kind(p)) for p in best]
+    # Exact matches keep their place and order; the rest is fused again with the
+    # any-word ranking, which a long query weighs above meaning.
+    first = sorted(exact, key=lambda p: (-scores[p], -p))
+    weight = ANY_WEIGHT if len(query.split()) > LONG_QUERY else 1
+    fused: dict[int, float] = {}
+    for rank, post_id in enumerate(any_ids, start=1):
+        fused[post_id] = weight / (RRF_K + rank)
+    for rank, post_id in enumerate(vector_ids, start=1):
+        fused[post_id] = fused.get(post_id, 0.0) + 1.0 / (RRF_K + rank)
+    rest = sorted(fused.keys() - exact, key=lambda p: (-fused[p], -p))
+    # A long query's keyword ranking can bury the post closest in meaning under posts
+    # that share one rare word; lift it to SEMANTIC_SLOT if it was near anyway.
+    if vector_ids and vector_ids[0] in rest[SEMANTIC_SLOT - 1 : SEMANTIC_REACH]:
+        rest.remove(vector_ids[0])
+        rest.insert(SEMANTIC_SLOT - 1, vector_ids[0])
+    return [(p, root_of[p], kind(p)) for p in first + rest]
 
 
 SNIPPET_TOKENS = 24  # words of the body shown around a keyword match
@@ -579,11 +658,12 @@ SNIPPET_TOKENS = 24  # words of the body shown around a keyword match
 MATCH_START, MATCH_END = "\x01", "\x02"
 
 
-def snippets(con, query: str, ids: list[int]) -> dict[int, tuple[str, tuple[int, int] | None]]:
-    """For each of these posts that holds every query word: the part of its body with
-    the most of them, as the body has it, and where the first of them is in that part
-    (start, end); or the body's opening and None when the words are in the title or tags."""
-    match = fts_query(query)
+def snippets(con, query: str, ids: list[int], any_word: bool = False) -> dict[int, tuple[str, tuple[int, int] | None]]:
+    """For each of these posts that holds every query word (with any_word, one of them):
+    the part of its body with the most of them, as the body has it, and where the first
+    of them is in that part (start, end); or the body's opening and None when the words
+    are in the title or tags."""
+    match = fts_any_query(query) if any_word else fts_query(query)
     if not match or not ids:
         return {}
     rows = con.execute(
