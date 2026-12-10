@@ -182,6 +182,20 @@ def test_purge_clears_a_search_in_a_backup_made_before_the_post(ck, home, tmp_pa
     assert count(home, "SELECT count(*) FROM posts") == 1
 
 
+def test_purge_clears_a_brief_that_quoted_the_post_on_the_board_and_in_backups(ck, home, tmp_path, monkeypatch):
+    b = tmp_path / "b"
+    ck("post", "passphrase leaked", f"The key is {SECRET}.")
+    ck("brief", f"rotate {SECRET} now", "-t", "ops")  # a brief logs its query, as a search does
+    ck("brief")  # and one without a query logs none
+    ck("backup", b)
+    assert any(SECRET.encode() in p.read_bytes() for p in _files(home, b))
+    assert _purge(ck, monkeypatch, 1)[0] == 0
+    for path in _files(home, b):
+        assert SECRET.encode() not in path.read_bytes(), path
+    assert count(home, "SELECT count(*) FROM events WHERE kind = 'brief' AND query IS NOT NULL") == 0
+    assert "brief (query cleared by purge) (filtered) → nothing" in ck("usage")[1]
+
+
 def test_purge_clears_a_search_for_a_span_whose_runs_all_appear_elsewhere(ck, home, monkeypatch):
     ck("post", "xkcd 936", "The comic's example is correct-horse-battery-staple.")
     ck("post", "leaked", "The vault password is correct-horse-battery-staple#")

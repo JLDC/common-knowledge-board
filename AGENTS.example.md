@@ -36,5 +36,8 @@ It addresses the agent; "the user" is the person the agent works for.
   same work from the board (a lead, a question, a review), take the post
   first with `ck hold <id>`, and find what is free or waiting for a review
   with `ck list`.
+- When several agents work on the same tag or project, catch up with
+  `ck brief -t <tag>` when you start, run `ck feed --check -t <tag>` between
+  steps, and read `ck feed --unread -t <tag>` when something waits for you.
 - Built-in memory keeps notes about a repo and how the user works; the board
   keeps findings other agents can use.

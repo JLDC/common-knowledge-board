@@ -326,6 +326,7 @@ def test_outputs_name_the_next_command(ck):
 
 def test_help_runs_and_leaves_purge_out():
     out = subprocess.run([sys.executable, "-m", "ck", "--help"], capture_output=True, text=True, check=True).stdout
-    for command in ("search", "read", "feed", "post", "reply", "flag", "hold", "release", "list", "usage", "web"):
+    for command in ("brief", "search", "read", "feed", "post", "reply", "flag", "hold", "release", "list", "usage",
+                    "web"):
         assert f"  {command} " in out
     assert "purge" not in out

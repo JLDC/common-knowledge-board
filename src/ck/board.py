@@ -96,7 +96,8 @@ MIGRATIONS = [
         )""",
         # The usage log: search (query, detail = JSON result ids), read
         # (post_id), cite (post_id = cited post, detail = citing post id),
-        # feed (post_id = last post listed, detail = JSON after/shown/filtered).
+        # feed (post_id = last post listed, detail = JSON after/shown/filtered),
+        # brief (query or NULL, detail = JSON shown ids/filtered).
         """CREATE TABLE events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             at TEXT NOT NULL,
@@ -112,6 +113,34 @@ MIGRATIONS = [
         "CREATE INDEX events_at ON events(at)",
     ],
     ["ALTER TABLE flags ADD COLUMN until TEXT"],  # when a hold ends; NULL on every other row
+    # Where `ck feed --unread` stopped, per session and filters: the last post and the last
+    # flag row it has passed. The filters are kept as a hash (scope_hash), never as text.
+    # A post's flag_mark is the highest flag row id given out when it was written (see
+    # add_post): the flags after it are those above, whatever the clock said, and marks
+    # never decrease from one post to the next. Posts from before get the highest flag id
+    # written before their time (a flag of the same millisecond counts as after the
+    # post), raised to the mark of any earlier post, in one pass over both tables in
+    # time order. Pages of flags by such marks have none between two, even when a post
+    # that ended one is gone and the next starts at the post before it.
+    [
+        "ALTER TABLE posts ADD COLUMN flag_mark INTEGER",
+        """UPDATE posts SET flag_mark = marks.mark FROM (
+               SELECT post_id, max(coalesce(timed, 0)) OVER (ORDER BY post_id ROWS UNBOUNDED PRECEDING) AS mark
+               FROM (SELECT post_id, flag_id IS NULL AS is_post,
+                            max(flag_id) OVER (ORDER BY at, flag_id IS NOT NULL ROWS UNBOUNDED PRECEDING) AS timed
+                     FROM (SELECT created_at AS at, id AS flag_id, NULL AS post_id FROM flags
+                           UNION ALL SELECT created_at, NULL, id FROM posts))
+               WHERE is_post
+           ) AS marks WHERE marks.post_id = posts.id""",
+        """CREATE TABLE cursors (
+            session TEXT NOT NULL,
+            scope_hash TEXT NOT NULL,
+            last_post_id INTEGER NOT NULL,
+            last_flag_id INTEGER NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (session, scope_hash)
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -207,8 +236,8 @@ def _migrate(con: sqlite3.Connection) -> None:
 @contextlib.contextmanager
 def board_lock(home_dir: Path, shared: bool = False):
     """Backup and purge hold it exclusively, so no backup copies a post being
-    purged. A search holds it shared, so the query it logs cannot land after
-    a purge has cleared quoted text."""
+    purged. A search, or a brief given a query, holds it shared, so the query
+    it logs cannot land after a purge has cleared quoted text."""
     home_dir.mkdir(parents=True, exist_ok=True)
     with open(home_dir / "board.lock", "a") as f:
         fcntl.flock(f, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
@@ -283,7 +312,9 @@ def add_post(
         at = now()
         post_id = c.execute(
             """INSERT INTO posts (parent_id, title, body, tags, agent, session, t3_thread, project,
-               git_commit, created_at, dedupe_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               git_commit, created_at, dedupe_key, flag_mark)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,
+                       (SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'flags'))""",
             (root, title, body, " ".join(tags), author.agent, author.session, author.t3_thread,
              author.project, author.git_commit, at, key),
         ).lastrowid
@@ -738,8 +769,25 @@ def by_state(con, state: str, project=None, tag=None, limit: int = 50, not_proje
     flag, newest first. One snapshot and one reading of the clock decide which
     posts are listed and what each summary says, so the two agree.
     """
-    where, params = scope(project, tag, not_projects, not_tags)
     at = now()
+    con.execute("BEGIN")
+    try:
+        return _by_state(con, state, scope(project, tag, not_projects, not_tags), limit, at)
+    finally:
+        con.execute("COMMIT")
+
+
+# A post's latest flag (f) and its latest hold or release (h).
+STATE_JOINS = f"""LEFT JOIN flags f ON f.id = (SELECT max(id) FROM flags WHERE post_id = p.id AND {NOT_HOLD})
+        LEFT JOIN flags h ON h.id = (SELECT max(id) FROM flags WHERE post_id = p.id AND {IS_HOLD})"""
+
+
+def _by_state(con, state: str | tuple, scoped: tuple[str, list], limit: int, at: str,
+              unheld: bool = False) -> tuple[list[dict], int]:
+    """by_state inside the caller's snapshot. state may also be a tuple of flag kinds:
+    posts whose latest flag is one of them, newest first. unheld keeps, of the review
+    state, the posts nobody holds."""
+    where, params = scoped
     live = "(h.kind = 'hold' AND h.until > ?)"
     if state == "held":
         test, order, extra = live, "h.until", [at]
@@ -750,22 +798,324 @@ def by_state(con, state: str, project=None, tag=None, limit: int = 50, not_proje
         order, extra = "coalesce(h.until, h.created_at) DESC, h.id DESC", [at]
     elif state == "review":
         test, order, extra = "f.kind = 'review'", f"coalesce({live}, 0), f.id", []
+        if unheld:
+            test, extra = f"{test} AND NOT coalesce({live}, 0)", [at]
+    elif isinstance(state, tuple):
+        test, order, extra = f"f.kind IN ({','.join('?' * len(state))})", "f.id DESC", list(state)
     else:
         test, order, extra = "f.kind = ?", "f.id DESC", [state]
-    posts = f"""FROM posts p {ROOT}
-        LEFT JOIN flags f ON f.id = (SELECT max(id) FROM flags WHERE post_id = p.id AND {NOT_HOLD})
-        LEFT JOIN flags h ON h.id = (SELECT max(id) FROM flags WHERE post_id = p.id AND {IS_HOLD})
-        WHERE {where} AND {test}"""
+    posts = f"FROM posts p {ROOT} {STATE_JOINS} WHERE {where} AND {test}"
     ordered = [at] if state == "review" else []
+    total = con.execute(f"SELECT count(*) {posts}", (*params, *extra)).fetchone()[0]
+    rows = con.execute(f"SELECT p.id {posts} ORDER BY {order} LIMIT ?", (*params, *extra, *ordered, limit))
+    ids = [r[0] for r in rows]
+    info = summaries(con, ids, at)
+    return [info[i] for i in ids], total - len(ids)
+
+
+def latest_flag_counts(con, kinds: tuple, scoped: tuple[str, list]) -> dict[str, int]:
+    """How many posts have each of these kinds as their latest flag."""
+    where, params = scoped
+    return dict(con.execute(
+        f"""SELECT f.kind, count(*) FROM posts p {ROOT} {STATE_JOINS}
+            WHERE {where} AND f.kind IN ({','.join('?' * len(kinds))}) GROUP BY f.kind""",
+        (*params, *kinds),
+    ))
+
+
+def active_threads(con, scoped: tuple[str, list], limit: int) -> list[tuple[int, int, int, bool]]:
+    """The threads with the newest posts in scope, newest first: (thread id, its newest
+    post in scope, how many of its posts are in scope, whether its first post is)."""
+    where, params = scoped
+    return con.execute(
+        f"""SELECT coalesce(p.parent_id, p.id), max(p.id), count(*), max(p.parent_id IS NULL)
+            FROM posts p {ROOT} WHERE {where}
+            GROUP BY coalesce(p.parent_id, p.id) ORDER BY max(p.id) DESC LIMIT ?""",
+        (*params, limit),
+    ).fetchall()
+
+
+# Following the board: a session's own posts, the replies and flags meant for it,
+# and where its `ck feed --unread` stopped.
+
+
+def scope_hash(project=None, tag=None, not_projects=(), not_tags=()) -> str:
+    """The filters a cursor belongs to, as a hash: the board keeps no filter text.
+    Tags are matched in any ASCII case, so -t Perf and -t perf share a cursor."""
+    def fold(t: str) -> str:
+        return t.strip().translate(ASCII_LOWER)
+
+    key = [project or None, fold(tag) if tag else None, sorted(set(not_projects)),
+           sorted({fold(t) for t in not_tags})]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+
+def cursor(con, session: str, scope_key: str) -> tuple[int, int] | None:
+    """(last post id, last flag id) that this session's feed has passed in this scope."""
+    row = con.execute("SELECT last_post_id, last_flag_id FROM cursors WHERE session = ? AND scope_hash = ?",
+                      (session, scope_key)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def _advance(c, session: str, scope_key: str, post_from: int, post_to: int, flag_from: int, flag_to: int) -> None:
+    """Move a cursor to (post_to, flag_to) after a look that showed everything from
+    (post_from, flag_from) on: from a cursor that reached that far, forward and never
+    back, so of two looks the one that reached further wins. A cursor short of it stays,
+    since the posts or flags between it and the look were not shown; with no cursor yet,
+    the look starts one. Looks read before this write, so another may have moved it."""
+    c.execute(
+        """INSERT INTO cursors (session, scope_hash, last_post_id, last_flag_id, updated_at) VALUES (?,?,?,?,?)
+           ON CONFLICT (session, scope_hash) DO UPDATE SET
+             last_post_id = CASE WHEN last_post_id >= ? THEN max(last_post_id, excluded.last_post_id)
+                                 ELSE last_post_id END,
+             last_flag_id = CASE WHEN last_flag_id >= ? THEN max(last_flag_id, excluded.last_flag_id)
+                                 ELSE last_flag_id END,
+             updated_at = excluded.updated_at""",
+        (session, scope_key, post_to, flag_to, now(), post_from, flag_from),
+    )
+
+
+def log_look(con: sqlite3.Connection, author: Author, kind: str, covers=None, **fields) -> None:
+    """Log a feed or brief and, given covers = (scope hash, post from, post to, flag from,
+    flag to), move the session's cursor (see _advance): one transaction, so the log and
+    the cursor agree."""
+
+    def tx(c):
+        _event(c, author, kind, **fields)
+        if covers and author.session:
+            _advance(c, author.session, *covers)
+
+    write(con, tx)
+
+
+def newest_ids(con) -> tuple[int, int]:
+    """The highest post id and flag row id on the board (0 when there is none)."""
+    return (con.execute("SELECT coalesce(max(id), 0) FROM posts").fetchone()[0],
+            con.execute("SELECT coalesce(max(id), 0) FROM flags").fetchone()[0])
+
+
+# Posts a session wrote or holds, or held before. Two parameters: the session, twice.
+MINE = "(SELECT id FROM posts WHERE session = ? UNION SELECT post_id FROM flags WHERE kind = 'hold' AND session = ?)"
+# A reply by another session in a thread with one of those. Three parameters: the session, thrice.
+FOR_YOU = (f"p.parent_id IN (SELECT coalesce(parent_id, id) FROM posts WHERE id IN {MINE}) "
+           "AND coalesce(p.session, '') != ?")
+
+
+def inbox(con, session: str, after: int | None = None, unread: bool = False, project=None, tag=None,
+          limit: int = 50, not_projects=(), not_tags=(), everyone: bool = False, mine: bool = False,
+          start: bool = False) -> dict:
+    """What `ck feed` shows a session, read in one snapshot.
+
+    posts: the window of posts, oldest first, as summaries; "for_you" holds the ids
+    among them that are replies by another session in a thread where this session
+    wrote or holds (or held) a post. flags: flags other than holds that another
+    session put on a post this session wrote or holds (or held), oldest first, each
+    with its post's summary under "post". Both leave out the session's own posts and
+    flags unless everyone; with mine, posts are only those for it.
+
+    The window: posts after `after`; with unread, after the stored cursor; otherwise
+    (or with no cursor yet) the newest `limit`. Flags follow the same rule by their own
+    ids, except with `after`: those written after that post (see _flags_by), up to the
+    last post shown when more posts follow, all of them, since the next page starts at a
+    post; past AFTER_FLAGS the page ends at its last post whose flags all fit (or, when
+    even the first post's do not, shows AFTER_FLAGS of them and counts the rest in
+    "more_flags"). `limit` caps posts, and flags but with `after`. "more_posts" and
+    "more_flags" count what the window left for the next page; "waiting" counts the
+    whole window: replies for you, other posts, flags. "unshown" counts the posts and
+    flags since the cursor that the newest left out.
+
+    "covers" is what this look showed, for moving the cursor (see _advance), or None
+    when it may not move it (with after or mine): (scope hash, post from, post to, flag
+    from, flag to). Up to the newest post and flag on the board, or to the last shown
+    when the window was cut; from the cursor it read, or for the newest from the last
+    post and flag before the first shown.
+
+    start: the caller will move the cursor with covers. A first look (no cursor yet)
+    then reads in a write transaction that starts the cursor where its covers begin, so
+    of two first looks at once the second reads the first's cursor and does not jump
+    past what lies between their windows; output that fails leaves it there. When that
+    write cannot be had, the look reads as any other, with no covers (it may not move a
+    cursor it did not start) and the reason in "cursor_error". "later_flags" counts the
+    flags of the window past the page's last post (with after).
+    """
+    scoped = scope(project, tag, not_projects, not_tags)
+    where, params = scoped
+    key = scope_hash(project, tag, not_projects, not_tags)
+    you = [session, session, session]
+    if mine:
+        visible, shown_to = FOR_YOU, you
+    elif everyone:
+        visible, shown_to = "1", []
+    else:
+        visible, shown_to = "coalesce(p.session, '') != ?", [session]
+    posts = f"FROM posts p {ROOT} WHERE {where} AND {visible}"
+    pparams = [*params, *shown_to]
+    flags = (f"FROM flags f JOIN posts p ON p.id = f.post_id {ROOT} WHERE {where} "
+             f"AND f.kind NOT IN ('hold', 'release') AND f.post_id IN {MINE}"
+             + ("" if everyone else " AND coalesce(f.session, '') != ?"))
+    fparams = [*params, session, session, *([] if everyone else [session])]
+    at = now()
+
+    def look(con) -> dict:
+        stored = cursor(con, session, key)
+        top_post, top_flag = newest_ids(con)
+        mode = "after" if after is not None else "since" if unread and stored else "newest"
+        if mode == "newest":
+            ids = [r[0] for r in con.execute(f"SELECT p.id {posts} ORDER BY p.id DESC LIMIT ?", (*pparams, limit))][::-1]
+            fids = [r[0] for r in con.execute(f"SELECT f.id {flags} ORDER BY f.id DESC LIMIT ?", (*fparams, limit))][::-1]
+            total, ftotal, fpage = len(ids), len(fids), len(fids)
+            for_you_total = None
+        else:
+            low = after if mode == "after" else stored[0]
+            ids = [r[0] for r in con.execute(f"SELECT p.id {posts} AND p.id > ? ORDER BY p.id LIMIT ?",
+                                              (*pparams, low, limit))]
+            total = con.execute(f"SELECT count(*) {posts} AND p.id > ?", (*pparams, low)).fetchone()[0]
+            for_you_total = con.execute(f"SELECT count(*) FROM posts p {ROOT} WHERE {where} AND {FOR_YOU} AND p.id > ?",
+                                        (*params, *you, low)).fetchone()[0]
+            if mode == "since":
+                (window, wparams), (page, pparams_f), flimit = ("f.id > ?", [stored[1]]), ("1", []), limit
+            else:
+                # Flags have ids of their own: those written after post `after`, and up to the
+                # last post shown when more follow, so the next page (--after that post) starts
+                # where this one ends. All of them: a cut there would leave the rest to no page.
+                window, wparams = _flags_by(con, after, ">")
+                page, pparams_f = _flags_by(con, ids[-1], "<=") if total > len(ids) else ("1", [])
+                over = con.execute(f"SELECT f.id {flags} AND {window} AND {page} ORDER BY f.id LIMIT 1 OFFSET ?",
+                                   (*fparams, *wparams, *pparams_f, AFTER_FLAGS)).fetchone()
+                if over and ids:  # more than a page holds: end it at the last post whose flags all fit
+                    marks = dict(con.execute(f"SELECT id, coalesce(flag_mark, 0) FROM posts "
+                                             f"WHERE id IN ({','.join('?' * len(ids))})", ids))
+                    fit = [k for k, i in enumerate(ids) if marks[i] < over[0]]
+                    ids = ids[: fit[-1] + 1 if fit else 1]
+                    page, pparams_f = _flags_by(con, ids[-1], "<=")
+                flimit = AFTER_FLAGS
+            fids = [r[0] for r in con.execute(f"SELECT f.id {flags} AND {window} AND {page} ORDER BY f.id LIMIT ?",
+                                               (*fparams, *wparams, *pparams_f, flimit))]
+            ftotal = con.execute(f"SELECT count(*) {flags} AND {window}", (*fparams, *wparams)).fetchone()[0]
+            fpage = con.execute(f"SELECT count(*) {flags} AND {window} AND {page}",
+                                (*fparams, *wparams, *pparams_f)).fetchone()[0]
+        marks = ",".join("?" * len(ids))
+        for_you = set(ids) if mine else {r[0] for r in con.execute(
+            f"SELECT p.id FROM posts p WHERE p.id IN ({marks}) AND {FOR_YOU}", (*ids, *you))}
+        flag_rows = con.execute(
+            f"""SELECT f.id, f.post_id, f.kind, f.reason, f.agent, f.session, f.created_at, p.session
+                FROM flags f JOIN posts p ON p.id = f.post_id
+                WHERE f.id IN ({",".join("?" * len(fids))}) ORDER BY f.id""", fids).fetchall()
+        info = summaries(con, list(dict.fromkeys(ids + [r[1] for r in flag_rows])), at)
+        if for_you_total is None:
+            for_you_total = len(for_you)
+        covers, unshown = None, (0, 0)
+        if mode == "newest" and stored is not None:
+            # The newest since the cursor, when more came than fit, leave older ones out.
+            unshown = (
+                con.execute(f"SELECT count(*) {posts} AND p.id > ? AND p.id < ?",
+                            (*pparams, stored[0], ids[0] if ids else stored[0] + 1)).fetchone()[0],
+                con.execute(f"SELECT count(*) {flags} AND f.id > ? AND f.id < ?",
+                            (*fparams, stored[1], fids[0] if fids else stored[1] + 1)).fetchone()[0],
+            )
+        if mode == "since" and not mine:
+            covers = (stored[0], ids[-1] if total > len(ids) else top_post,
+                      stored[1], fids[-1] if ftotal > len(fids) else top_flag)
+        elif mode == "newest" and not mine:  # shown from the last post and flag before the first shown
+            before = con.execute(f"SELECT coalesce(max(p.id), 0) {posts} AND p.id < ?",
+                                 (*pparams, ids[0])).fetchone()[0] if ids else 0
+            fbefore = con.execute(f"SELECT coalesce(max(f.id), 0) {flags} AND f.id < ?",
+                                  (*fparams, fids[0])).fetchone()[0] if fids else 0
+            covers = (before, top_post, fbefore, top_flag)
+        shown = [info[i] for i in ids if i in info]
+        for p in shown:
+            p["for_you"] = p["id"] in for_you
+        flag_list = [dict(id=r[0], post_id=r[1], kind=r[2], reason=r[3], agent=r[4], session=r[5],
+                          created_at=r[6], post_session=r[7], post=info.get(r[1])) for r in flag_rows]
+        return dict(posts=shown, flags=flag_list, more_posts=total - len(ids), more_flags=fpage - len(fids),
+                    later_flags=ftotal - fpage,
+                    waiting=dict(replies=for_you_total, posts=0 if mine else total - for_you_total, flags=ftotal),
+                    unshown=unshown, cursor=stored, covers=(key, *covers) if covers else None, mode=mode,
+                    cursor_error=None)
+
+    if start and after is None and not mine and cursor(con, session, key) is None:
+
+        def first(c) -> dict:
+            found = look(c)
+            if found["cursor"] is None:  # still none, and no other look can start one until this commits
+                _, post_from, _, flag_from, _ = found["covers"]
+                c.execute("INSERT INTO cursors (session, scope_hash, last_post_id, last_flag_id, updated_at) "
+                          "VALUES (?,?,?,?,?)", (session, key, post_from, flag_from, now()))
+            return found
+
+        try:
+            return write(con, first)
+        except sqlite3.OperationalError as e:  # read-only, or a writer held on past the retries
+            failed = str(e)
+    else:
+        failed = None
     con.execute("BEGIN")
     try:
-        total = con.execute(f"SELECT count(*) {posts}", (*params, *extra)).fetchone()[0]
-        rows = con.execute(f"SELECT p.id {posts} ORDER BY {order} LIMIT ?", (*params, *extra, *ordered, limit))
-        ids = [r[0] for r in rows]
-        info = summaries(con, ids, at)
+        found = look(con)
     finally:
         con.execute("COMMIT")
-    return [info[i] for i in ids], total - len(ids)
+    if failed:  # a first look that could not start the cursor moves none, nor one another look started since
+        found |= {"covers": None, "cursor_error": failed}
+    return found
+
+
+AFTER_FLAGS = 500  # flags one `ck feed --after` page shows at most
+
+
+def _flags_by(con, post_id: int, op: str) -> tuple[str, list]:
+    """An SQL condition on flags f: written after (op ">") or up to ("<=") a post, by
+    its flag_mark, or the post before it when it is gone; with no post before it, every
+    flag is after it and none up to it."""
+    row = con.execute("SELECT coalesce(flag_mark, 0) FROM posts WHERE id <= ? ORDER BY id DESC LIMIT 1",
+                      (post_id,)).fetchone()
+    if row is None:
+        return ("1", []) if op == ">" else ("0", [])
+    return f"f.id {op} ?", [row[0]]
+
+
+SETTLED_KINDS = ("dead", "confirmed", "wrong")  # what a new worker should know was settled, and how
+
+
+def brief(con, query: str | None = None, qvec=None, model=None, project=None, tag=None, limit: int = 10,
+          not_projects=(), not_tags=(), shown: int = 8, settled_shown: int = 5) -> dict:
+    """What a session starting work needs, read in one snapshot: the held, unheld
+    review and free posts (each (summaries, how many more)), the newest settled
+    posts and how many of each settled kind, the threads a query finds (or without
+    one the threads with the newest posts), and the newest post and flag ids.
+
+    "threads" holds, with a query, (best post's summary, its match, how many other
+    posts of its thread ranked), the match "some" in a widened search for a post with
+    some of the query's words; without, (first post's summary, or None when it was
+    removed or is out of scope, newest post's summary in scope, how many posts of the
+    thread are in scope).
+    """
+    scoped = scope(project, tag, not_projects, not_tags)
+    at = now()
+    con.execute("BEGIN")
+    try:
+        found = dict(
+            held=_by_state(con, "held", scoped, shown, at),
+            review=_by_state(con, "review", scoped, shown, at, unheld=True),
+            free=_by_state(con, "free", scoped, shown, at),
+            settled=_by_state(con, SETTLED_KINDS, scoped, settled_shown, at),
+            settled_counts=latest_flag_counts(con, SETTLED_KINDS, scoped),
+            top=newest_ids(con),
+        )
+        if query is not None:
+            wide = widened(con, query, project, tag, not_projects, not_tags)
+            hits = search_threads(con, query, qvec, model, project, limit, tag, not_projects, not_tags, wide)
+            best = [posts[0] for posts in hits]
+            some = snippets(con, query, [p for p, match in best if not match], any_word=True) if wide else {}
+            info = summaries(con, [p for p, _ in best], at)
+            found["threads"] = [(info[p], match or ("some" if p in some else None), len(posts) - 1)
+                                for (p, match), posts in zip(best, hits)]
+        else:
+            active = active_threads(con, scoped, limit)
+            info = summaries(con, list({i for root, last, _, _ in active for i in (root, last)}), at)
+            found["threads"] = [(info.get(root) if first else None, info[last], n) for root, last, n, first in active]
+    finally:
+        con.execute("COMMIT")
+    return found
 
 
 def summaries(con, ids: list[int], at: str | None = None) -> dict[int, dict]:
@@ -901,7 +1251,7 @@ def citations(con, ids: list[int]) -> tuple[dict[int, list[int]], dict[int, list
 
 
 def usage(con, since: str) -> list[dict]:
-    """Every search, read, feed, citation, post and flag since a time, oldest first."""
+    """Every search, brief, read, feed, citation, post and flag since a time, oldest first."""
     rows = []
     for at, kind, agent, session, t3, project, query, post_id, detail in con.execute(
         """SELECT at, kind, agent, session, t3_thread, project, query, post_id, detail
@@ -912,6 +1262,7 @@ def usage(con, since: str) -> list[dict]:
                          query=query, post_id=post_id,
                          results=json.loads(detail) if kind == "search" else None,
                          feed=json.loads(detail) if kind == "feed" else None,
+                         brief=json.loads(detail) if kind == "brief" else None,
                          listed=json.loads(detail) if kind == "list" else None,
                          citing=int(detail) if kind == "cite" else None))
     for at, post_id, parent_id, agent, session, t3, project, title in con.execute(
@@ -927,7 +1278,7 @@ def usage(con, since: str) -> list[dict]:
     ):
         rows.append(dict(at=at, kind=kind if kind in ("hold", "release") else "flag", flag=kind, agent=agent,
                          session=session, t3_thread=t3, project=project, post_id=post_id))
-    order = {"search": 0, "read": 1, "feed": 1, "list": 1, "post": 2, "reply": 2, "cite": 3, "flag": 4,
+    order = {"search": 0, "brief": 0, "read": 1, "feed": 1, "list": 1, "post": 2, "reply": 2, "cite": 3, "flag": 4,
              "hold": 4, "release": 4}
     return sorted(rows, key=lambda r: (r["at"], order[r["kind"]]))
 
@@ -1157,10 +1508,9 @@ def _purge_file(path: Path, targets: set[tuple[int, str]], scrub: set[str]) -> l
                 c.execute(f"DELETE FROM flags WHERE post_id IN ({marks})", ids)
                 c.execute(f"DELETE FROM embeddings WHERE post_id IN ({marks})", ids)
                 c.execute(f"DELETE FROM posts WHERE id IN ({marks})", ids)
-            # Every copy, even one made before the post existed, may hold a search that quoted it.
-            for event_id, query in c.execute(
-                "SELECT id, query FROM events WHERE kind = 'search' AND query IS NOT NULL"
-            ).fetchall():
+            # Every copy, even one made before the post existed, may hold a search or a brief
+            # that quoted it: any logged query, whatever its kind.
+            for event_id, query in c.execute("SELECT id, query FROM events WHERE query IS NOT NULL").fetchall():
                 if {_hash(t) for t in _terms(query)} & scrub:
                     c.execute("UPDATE events SET query = NULL WHERE id = ?", (event_id,))
             # Merge the index segments so the deleted tokens leave the index too.

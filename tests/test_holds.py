@@ -441,7 +441,7 @@ def test_a_board_from_before_holds_gains_them(tmp_path):
     con.close()
 
     con = board.open_board(tmp_path)
-    assert con.execute("PRAGMA user_version").fetchone()[0] == board.SCHEMA_VERSION == 2
+    assert con.execute("PRAGMA user_version").fetchone()[0] == board.SCHEMA_VERSION == 3
     assert board.summaries(con, [1])[1]["flag"]["kind"] == "outdated"
     author = Author("codex", "s1", None, None, None)
     assert board.hold(con, author, 2)["taken"]
