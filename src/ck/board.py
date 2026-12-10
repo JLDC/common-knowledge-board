@@ -502,19 +502,45 @@ def search(con, query: str, qvec=None, model=None, project=None, limit=10, tag=N
     top; within each group the fused score decides. project and tag keep only
     their posts; not_projects and not_tags leave theirs out.
     """
+    ranking = _ranked(con, query, qvec, model, project, tag, not_projects, not_tags)
+    return [(post_id, match) for post_id, _, match in ranking[:limit]]
+
+
+def search_threads(con, query: str, qvec=None, model=None, project=None, limit=10, tag=None, not_projects=(),
+                   not_tags=()) -> list[list[tuple[int, str | None]]]:
+    """The same ranking as search, with one entry per thread.
+
+    Returns the best `limit` threads, best first. Each is its posts as
+    [(post id, match)] in ranking order: the best-ranked one, then every other
+    post of that thread ranked above the best post of the first thread left out.
+    """
+    threads: dict[int, list] = {}
+    for post_id, root_id, match in _ranked(con, query, qvec, model, project, tag, not_projects, not_tags):
+        if root_id not in threads:
+            if len(threads) == limit:
+                break
+            threads[root_id] = []
+        threads[root_id].append((post_id, match))
+    return list(threads.values())
+
+
+def _ranked(con, query: str, qvec, model, project, tag, not_projects, not_tags) -> list[tuple[int, int, str | None]]:
+    """Every post the query reaches as (post id, id of its thread's first post, match), best first."""
     where, scoped = scope(project, tag, not_projects, not_tags)
-    keyword_ids, exact = [], set()
+    keyword_ids, exact, root_of = [], set(), {}
     match = fts_query(query)
     if match:
         # SQLite's lower() folds ASCII only; casefold also matches ÉCHEC_CODE to échec_code.
         con.create_function("casefold", 1, lambda s: s.casefold(), deterministic=True)
-        for post_id, is_exact in con.execute(
-            f"""SELECT f.rowid, instr(casefold(p.title || char(10) || p.body || char(10) || p.tags), ?) > 0
+        for post_id, root_id, is_exact in con.execute(
+            f"""SELECT f.rowid, coalesce(p.parent_id, p.id),
+                       instr(casefold(p.title || char(10) || p.body || char(10) || p.tags), ?) > 0
                 FROM posts_fts f JOIN posts p ON p.id = f.rowid {ROOT}
                 WHERE posts_fts MATCH ? AND {where} ORDER BY f.rank""",
             (query.strip().casefold(), match, *scoped),
         ):
             keyword_ids.append(post_id)
+            root_of[post_id] = root_id
             if is_exact:
                 exact.add(post_id)
     vector_ids = []
@@ -522,14 +548,16 @@ def search(con, query: str, qvec=None, model=None, project=None, limit=10, tag=N
         import numpy as np
 
         rows = con.execute(
-            f"""SELECT e.post_id, e.vector FROM embeddings e JOIN posts p ON p.id = e.post_id {ROOT}
+            f"""SELECT e.post_id, coalesce(p.parent_id, p.id), e.vector
+                FROM embeddings e JOIN posts p ON p.id = e.post_id {ROOT}
                 WHERE e.model = ? AND {where}""",
             (model, *scoped),
         ).fetchall()
         if rows:
-            matrix = np.frombuffer(b"".join(r[1] for r in rows), dtype="<f4").reshape(len(rows), -1)
+            matrix = np.frombuffer(b"".join(r[2] for r in rows), dtype="<f4").reshape(len(rows), -1)
             order = np.argsort(-(matrix @ qvec), kind="stable")
             vector_ids = [rows[i][0] for i in order]
+            root_of.update((r[0], r[1]) for r in rows)
     scores: dict[int, float] = {}
     for ranking in (keyword_ids, vector_ids):
         for rank, post_id in enumerate(ranking, start=1):
@@ -540,8 +568,43 @@ def search(con, query: str, qvec=None, model=None, project=None, limit=10, tag=N
         return "exact" if p in exact else "words" if p in keyword else None
 
     tier = {"exact": 0, "words": 1, None: 2}
-    best = sorted(scores, key=lambda p: (tier[kind(p)], -scores[p], -p))[:limit]
-    return [(p, kind(p)) for p in best]
+    best = sorted(scores, key=lambda p: (tier[kind(p)], -scores[p], -p))
+    return [(p, root_of[p], kind(p)) for p in best]
+
+
+SNIPPET_TOKENS = 24  # words of the body shown around a keyword match
+# Put around each query word in a second copy of a snippet, to find where the first one
+# is. Control characters: the index splits words at them, so no word begins with one, and
+# the two copies first differ exactly where the first mark is, whatever the body holds.
+MATCH_START, MATCH_END = "\x01", "\x02"
+
+
+def snippets(con, query: str, ids: list[int]) -> dict[int, tuple[str, tuple[int, int] | None]]:
+    """For each of these posts that holds every query word: the part of its body with
+    the most of them, as the body has it, and where the first of them is in that part
+    (start, end); or the body's opening and None when the words are in the title or tags."""
+    match = fts_query(query)
+    if not match or not ids:
+        return {}
+    rows = con.execute(
+        f"""SELECT rowid, snippet(posts_fts, 1, '', '', '…', {SNIPPET_TOKENS}),
+                   snippet(posts_fts, 1, ?, ?, '…', {SNIPPET_TOKENS}) FROM posts_fts
+            WHERE posts_fts MATCH ? AND rowid IN ({",".join("?" * len(ids))})""",
+        (MATCH_START, MATCH_END, match, *ids),
+    )
+    found = {}
+    for post_id, part, marked in rows:
+        start = next((i for i, (a, b) in enumerate(zip(part, marked)) if a != b), None)
+        where = None
+        if start is not None:
+            # Past the opening mark the copies agree, one character apart, up to the closing
+            # one. A match of two words (parse_date) can hold the body's own \x02 between
+            # them, so the closing mark is not searched for by its character.
+            length = next((i for i, (a, b) in enumerate(zip(part[start:], marked[start + 1:])) if a != b),
+                          len(part) - start)
+            where = (start, start + length)
+        found[post_id] = (part, where)
+    return found
 
 
 # A reply belongs to its thread, so the root's tags count as its own.
@@ -721,11 +784,40 @@ def _thread(con, post_id: int) -> list[dict]:
     ):
         flags.setdefault(r[0], []).append(dict(kind=r[1], reason=r[2], agent=r[3], created_at=r[4]))
     held, left = holds(con, ids), handoffs(con, ids)
+    cites, cited_by = citations(con, ids)
     for p in posts:
         p["flags"] = flags.get(p["id"], [])
         p["hold"] = held.get(p["id"])
         p["handoff"] = left.get(p["id"])
+        p["cites"] = cites.get(p["id"], [])
+        p["cited_by"] = cited_by.get(p["id"], [])
     return posts
+
+
+def citations(con, ids: list[int]) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+    """For these posts: the posts each one cites, and the posts citing each, lowest id first.
+
+    Read from the usage log, where --cites records them. A purged post is on
+    neither side: the log keeps its id, and the join on posts leaves it out.
+    The citing post must have been written at the event's time, so a post
+    that took a purged post's id after a restore does not inherit its citations.
+    """
+    marks = ",".join("?" * len(ids))
+    asked = set(ids)
+    cites: dict[int, set] = {}
+    cited_by: dict[int, set] = {}
+    for cited, citing in con.execute(
+        f"""SELECT e.post_id, b.id FROM events e
+            JOIN posts a ON a.id = e.post_id
+            JOIN posts b ON b.id = CAST(e.detail AS INTEGER) AND b.created_at = e.at
+            WHERE e.kind = 'cite' AND (e.post_id IN ({marks}) OR b.id IN ({marks}))""",
+        (*ids, *ids),
+    ):
+        if citing in asked:  # a post outside ids would get only the part of its list that touches them
+            cites.setdefault(citing, set()).add(cited)
+        if cited in asked:
+            cited_by.setdefault(cited, set()).add(citing)
+    return {k: sorted(v) for k, v in cites.items()}, {k: sorted(v) for k, v in cited_by.items()}
 
 
 def usage(con, since: str) -> list[dict]:
@@ -758,6 +850,11 @@ def usage(con, since: str) -> list[dict]:
     order = {"search": 0, "read": 1, "feed": 1, "list": 1, "post": 2, "reply": 2, "cite": 3, "flag": 4,
              "hold": 4, "release": 4}
     return sorted(rows, key=lambda r: (r["at"], order[r["kind"]]))
+
+
+def post_projects(con) -> dict[int, str | None]:
+    """The project of every post on the board."""
+    return dict(con.execute("SELECT id, project FROM posts"))
 
 
 # Backups and purge

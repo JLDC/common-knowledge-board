@@ -360,7 +360,7 @@ def test_two_held_posts_of_the_largest_size_read_uncut(ck, home):
         board.hold(con, second, post_id, note="n" * board.REASON_MAX)
         for _ in range(cli.FLAGS_SHOWN):
             board.add_flag(con, first, post_id, "outdated", "x" * board.REASON_MAX)
-    code, out, _ = ck("read", 2)
+    code, out, _ = ck("read", 1)  # the thread: both posts in full
     assert code == 0 and "(cut:" not in out and len(out.rstrip("\n")) <= cli.READ_MAX
     assert out.count("held by " + "b" * 40 + " zzzzzzzz until") == 2
     assert out.count("earlier: released by " + "a" * 40 + " ssssssss just now") == 2
@@ -368,8 +368,8 @@ def test_two_held_posts_of_the_largest_size_read_uncut(ck, home):
 
 
 @pytest.mark.parametrize("extra", [["a short note between them " + "s" * 2000],
-                                   [f"note {i} " + "s" * 50 for i in range(10)]])
-def test_two_largest_posts_stay_uncut_beside_replies_that_do_not_fit(ck, home, extra):
+                                   [f"note {i} " + "s" * 50 for i in range(30)]])
+def test_a_reply_of_the_largest_size_reads_uncut_above_the_list_of_the_others(ck, home, extra):
     tags = sum((["-t", f"{i}" * board.TAG_MAX] for i in range(board.TAGS_MAX)), [])
     ck("post", "t" * board.TITLE_MAX, "b" * board.BODY_MAX, *tags)
     ck("reply", 1, "r" * board.BODY_MAX, *tags)
@@ -385,26 +385,28 @@ def test_two_largest_posts_stay_uncut_beside_replies_that_do_not_fit(ck, home, e
             board.add_flag(con, first, post_id, "outdated", "x" * board.REASON_MAX)
     code, out, _ = ck("read", 2)
     assert code == 0 and len(out.rstrip("\n")) <= cli.READ_MAX
-    assert "(cut:" not in out and "b" * board.BODY_MAX in out and "r" * board.BODY_MAX in out
-    # The two take the room. What is left goes to the newest replies, and a line for each of the rest.
-    assert re.search(r"^\d+ repl(y|ies) did not fit and (is|are) left out", out, re.M)
-    for post_id in range(3, 3 + len(extra)):
-        assert f"\n#{post_id} · reply to #1" in out or f"\n  #{post_id} user: " in out
+    assert "(cut:" not in out and "r" * board.BODY_MAX in out and "b" * 200 not in out
+    assert out.startswith(f"#2 is a reply in thread #1: {'t' * board.TITLE_MAX}\nthread flagged outdated by ")
+    # The thread's first post and the latest replies get a line each.
+    listed = [int(i) for i in re.findall(r"^  #(\d+) ", out, re.M)]
+    assert listed[0] == 1 and listed[1:] == list(range(3, 3 + len(extra)))[-cli.SKIPPED_SHOWN:]
 
 
-def test_read_cuts_the_root_and_the_asked_post_only_when_they_do_not_fit_to_the_character(ck, monkeypatch):
+@pytest.mark.parametrize("asked, left_out", [(1, "2 replies did not fit and are left out"),
+                                             (2, "The thread's other posts, one line each")])
+def test_read_cuts_the_asked_post_only_when_it_does_not_fit_to_the_character(ck, monkeypatch, asked, left_out):
     ck("post", "a lead", "b" * 500)
     ck("reply", 1, "r" * 500)
     ck("reply", 1, "a long reply that is left out " + "s" * 3000)
     monkeypatch.setattr(cli, "READ_MAX", 3000)
-    out = ck("read", 2)[1]
-    assert "1 reply did not fit and is left out" in out and "(cut:" not in out
-    exact = len(out.rstrip("\n"))
+    out = ck("read", asked)[1]
+    assert left_out in out and "(cut:" not in out and "s" * 200 not in out
+    exact = len(out)  # with the newline that ends it
     monkeypatch.setattr(cli, "READ_MAX", exact)  # room for this output and not a character more
-    assert ck("read", 2)[1] == out
+    assert ck("read", asked)[1] == out
     monkeypatch.setattr(cli, "READ_MAX", exact - 1)
-    cut = ck("read", 2)[1]
-    assert "(cut:" in cut and len(cut.rstrip("\n")) <= exact - 1
+    cut = ck("read", asked)[1]
+    assert "(cut:" in cut and len(cut) <= exact - 1
 
 
 def test_a_refusal_escapes_the_text_it_quotes(ck, session):

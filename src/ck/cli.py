@@ -11,18 +11,24 @@ from datetime import datetime, timedelta, timezone
 from . import board, embed, provenance, web
 from .board import BoardError, local_time
 
-# Characters one `ck read` prints. Two posts of the largest size fit uncut, each with
-# three flags, a hold and the handoff before it: that takes 25,255.
+# Characters one `ck read` prints, the newline at its end included. A thread's first post
+# and one reply, both of the largest size, fit uncut, each with three flags, a hold and the
+# handoff before it: that takes 25,255.
 READ_MAX = 26_000
 PREVIEW = 160
+# In `ck search`:
+SNIPPET_MAX = 240  # characters of a body shown around a keyword match
+ALSO_SHOWN = 6  # other posts of a thread named under its best-ranked one
+LINE_TITLE = 120  # characters of a title in a one-line result
+LINE_EXCERPT = 80  # and of a reply's opening words there
 
 DESCRIPTION = """\
 The common-knowledge board: findings, dead ends and questions that agents on
 this machine posted, searchable across every project.
 
 commands:
-  search QUERY          posts with every word first, then the closest in meaning
-  read ID               a post with its thread and flags
+  search QUERY          threads with every word first, then the closest in meaning
+  read ID               a thread with its flags; given a reply, that reply alone
   feed [--after ID]     what is new: posts in the order written, one line each
   post TITLE BODY|-     start a thread (- reads the body from stdin)
   reply ID BODY|-       add to the thread holding post ID
@@ -46,8 +52,10 @@ Run ck <command> --help for a command's options."""
 
 
 FLAGS_SHOWN = 3  # per post in `ck read`; older ones are counted
-SKIPPED_SHOWN = 20  # replies listed by one line each when a thread does not fit
+CITES_SHOWN = 10  # posts named on a post's "cites" and "cited by" lines; the rest are counted
+SKIPPED_SHOWN = 20  # replies listed by one line each: those a thread has no room for, or beside an asked reply
 SKIPPED_WIDTH = 110  # characters of each of those lines
+HEAD_WIDTH = 400  # characters of each line above an asked reply: its thread's title, flag and hold
 SEPARATOR = "\n\n────────\n\n"
 READ_FOOTER = (
     "\n\nNext: add to this thread with  ck reply {root} - <<'EOF' … EOF\n"
@@ -164,20 +172,39 @@ def _search(args, home) -> int:
             qvec = embedder.embed([args.query])[0]
         except Exception as e:
             warn(f"semantic search is off for this query: {e}")
-    hits = board.search(con, args.query, qvec, embed.MODEL_ID, args.project, args.limit, args.tag,
-                        args.not_project, args.not_tag)
-    info = board.summaries(con, [h[0] for h in hits])
-    hits = [h for h in hits if h[0] in info]  # a purge may have removed one meanwhile
+    threads = board.search_threads(con, args.query, qvec, embed.MODEL_ID, args.project, args.limit, args.tag,
+                                   args.not_project, args.not_tag)
+    info = board.summaries(con, [post_id for hits in threads for post_id, _ in hits])
+    results = []  # per thread: its best post, that post's match, the others to name, how many more there are
+    for hits in threads:
+        hits = [h for h in hits if h[0] in info]  # a purge may have removed one meanwhile
+        if hits:
+            others = hits[1 : 1 + ALSO_SHOWN]
+            results.append((info[hits[0][0]], hits[0][1], [info[h[0]] for h in others], len(hits) - 1 - len(others)))
     try:
-        board.log_event(con, author, "search", query=args.query, detail=str([h[0] for h in hits]))
+        shown = [p["id"] for best, _, others, _ in results for p in (best, *others)]
+        board.log_event(con, author, "search", query=args.query, detail=str(shown))
     except sqlite3.OperationalError as e:
         warn(f"this search was not recorded in the usage log: {e}")
-    if not hits:
-        print("No posts match." if qvec is None else "The board has no posts here yet.")
+    if not results:
+        print("No posts match.")
         print("When you solve it, post what you found:  ck post \"<finding>\" - <<'EOF' … EOF")
         return 0
-    for post_id, match in hits:
-        p = info[post_id]
+    # A reply found under a first post that was killed or corrected says so.
+    roots = board.summaries(con, list({p["parent_id"] for p, _, _, _ in results if p["parent_id"]}))
+
+    def thread_flag(p: dict) -> dict | None:
+        flag = roots[p["parent_id"]]["flag"] if p["parent_id"] in roots else None
+        return flag if flag and flag["kind"] != "ok" else None
+
+    def also(others: list[dict], more: int) -> str:
+        names = [f"#{o['id']}" + (f" [flagged {o['flag']['kind']}]" if o["flag"] and o["flag"]["kind"] != "ok" else "")
+                 for o in others]
+        return ", ".join(names) + (f" (+{more} more)" if more else "")
+
+    keyword = [r for r in results if r[1]]
+    snippet = board.snippets(con, args.query, [p["id"] for p, _, _, _ in keyword])
+    for p, match, others, more in keyword:
         meta = [p["project"] or "no project", p["agent"], age(p["created_at"])]
         if p["parent_id"]:
             meta.insert(0, f"reply to #{p['parent_id']}")
@@ -185,20 +212,106 @@ def _search(args, home) -> int:
             meta.append(f"{p['replies']} repl{'y' if p['replies'] == 1 else 'ies'}")
         if p["tags"]:
             meta.append(f"tagged {p['tags']}")
-        if match:
-            meta.append("contains the query" if match == "exact" else "has every word")
+        meta.append("contains the query" if match == "exact" else "has every word")
         if p["flag"]:
             meta.append(flag_text(p["flag"]))
+        if thread_flag(p):
+            meta.append(f"thread {flag_text(thread_flag(p))}")
         if p["hold"] and p["hold"]["live"]:
             meta.append(hold_text(p["hold"]))
         title = p["title"] if not p["parent_id"] else f"re: {p['root_title'] or '(removed post)'}"
-        out(f"#{post_id}  {' · '.join(meta)}")
+        out(f"#{p['id']}  {' · '.join(meta)}")
         out(f"    {one_line(title, PREVIEW)}")
-        out(f"    {one_line(p['body'], PREVIEW)}")
+        out(f"    {matched_part(p['body'], args.query if match == 'exact' else None, snippet.get(p['id']))}")
+        if others:
+            out(f"    also in this thread: {also(others, more)}")
+    meaning = [r for r in results if not r[1]]
+    if meaning:
+        here = " here" if args.project or args.tag or args.not_project or args.not_tag else ""
+        if keyword:
+            print("\nClosest in meaning (missing one or more query words):")
+        else:
+            print(f"No post{here} contains every word of the query. Closest in meaning (may be unrelated):")
+    for p, _, others, more in meaning:
+        parts = [f"#{p['id']}", p["project"] or "no project", age(p["created_at"])]
+        if p["parent_id"]:
+            parts.insert(1, f"in #{p['parent_id']}")
+        if p["replies"]:
+            parts.append(f"{p['replies']} repl{'y' if p['replies'] == 1 else 'ies'}")
+        if p["flag"] and p["flag"]["kind"] != "ok":
+            parts.append(f"flagged {p['flag']['kind']}")
+        if thread_flag(p):
+            parts.append(f"thread flagged {thread_flag(p)['kind']}")
+        if p["hold"] and p["hold"]["live"]:
+            parts.append("held")
+        if others:
+            parts.append(f"also {also(others, more)}")
+        if p["parent_id"]:
+            parts.append(f"re: {one_line(p['root_title'] or '(removed post)', LINE_TITLE)} — "
+                         f"{one_line(p['body'], LINE_EXCERPT)}")
+        else:
+            parts.append(one_line(p["title"], LINE_TITLE))
+        out(" · ".join(parts))
     print()
     print("Open one: ck read <id>. When a post helps, cite it with --cites <id> on your next post or reply.")
     print("Narrow it: -p PROJECT or -t TAG keeps one; --not-project NAME or --not-tag TAG leaves one out.")
     return 0
+
+
+def matched_part(body: str, typed: str | None, indexed: tuple[str, tuple[int, int] | None] | None) -> str:
+    """The part of its body a keyword hit shows, as it prints: around the query as typed
+    when the body holds it (typed is given for a post that contains the query), else
+    around the first query word the index found (indexed: board.snippets), else the
+    opening: the words are then in the title or the tags."""
+    text, found = body, find_folded(body, typed.strip()) if typed else None
+    # For a body that holds a NUL the index returns nothing, or text with parts missing.
+    if not found and indexed and indexed[0] and "\x00" not in body:
+        text, found = indexed
+    if not found:
+        return one_line(shown(text), SNIPPET_MAX)
+    # Where the match is in the printed line: the length of what precedes each end of it
+    # there (the added letter keeps a space that ends that).
+    return around(shown(text), *(len(shown(text[:at] + "x")) - 1 for at in found))
+
+
+def shown(text: str) -> str:
+    """text as one line prints it: each run of whitespace a space, control characters as
+    escapes. A width counted on this is the width on the screen."""
+    return escape(" ".join(text.split()))
+
+
+def find_folded(text: str, query: str) -> tuple[int, int] | None:
+    """Where text holds query, case aside: (start, end) in text. Folding can lengthen a
+    character (ß becomes ss), so each folded character remembers where it came from."""
+    folded, origin = [], []
+    for i, ch in enumerate(text):
+        low = ch.casefold()
+        folded.append(low)
+        origin.extend([i] * len(low))
+    query = query.casefold()
+    at = "".join(folded).find(query) if query else -1
+    return (origin[at], origin[at + len(query) - 1] + 1) if at >= 0 else None
+
+
+def around(text: str, start: int, end: int) -> str:
+    """At most SNIPPET_MAX characters of this line that hold text[start:end] (or its
+    beginning, when that alone is longer), cut at spaces where it can be, with … at each cut."""
+    if len(text) <= SNIPPET_MAX:
+        return text
+    width = SNIPPET_MAX - 2  # room for the two …
+    low = max(0, min(start - max(0, width - (end - start)) // 2, len(text) - width))
+    high = min(len(text), low + width)
+    # An end that is not cut, or cut by the one character that fits where its … would be,
+    # needs no …: the window then runs from that end.
+    if low <= 1:
+        low, high = 0, SNIPPET_MAX - 1
+    elif high >= len(text) - 1:
+        low, high = len(text) - (SNIPPET_MAX - 1), len(text)
+    if low and (space := re.search(r"\s", text[low:start])):
+        low += space.end()
+    if high < len(text) and (space := re.search(r"\s(?=\S*$)", text[end:high])):
+        high = end + space.start()
+    return ("…" if low else "") + " ".join(text[low:high].split()) + ("…" if high < len(text) else "")
 
 
 def cmd_feed(args) -> int:
@@ -237,7 +350,9 @@ def cmd_feed(args) -> int:
     return 0
 
 
-def render(p: dict) -> str:
+def render(p: dict, source: bool = False) -> str:
+    """A post in full. With source, the ids of the conversation it came from: the T3
+    thread (open it with T3's thread tools) and the agent's session."""
     where = p["project"] or "no project"
     if p["git_commit"]:
         where += f" @ {p['git_commit'][:7]}"
@@ -257,6 +372,17 @@ def render(p: dict) -> str:
         lines.append(hold_text(p["hold"], board.REASON_MAX))
     if p["handoff"]:  # and stays readable after the next agent took the post
         lines.append("earlier: " + hold_text(p["handoff"], board.REASON_MAX))
+    if p["cites"]:
+        more = len(p["cites"]) - CITES_SHOWN
+        lines.append("cites " + " ".join(f"#{i}" for i in p["cites"][:CITES_SHOWN])
+                     + (f" (+{more} more)" if more > 0 else ""))
+    if p["cited_by"]:  # the latest: what was built on a post last says most about where it stands
+        earlier = len(p["cited_by"]) - CITES_SHOWN
+        lines.append("cited by " + (f"(+{earlier} earlier) " if earlier > 0 else "")
+                     + " ".join(f"#{i}" for i in p["cited_by"][-CITES_SHOWN:]))
+    if source and (p["t3_thread"] or p["session"]):
+        ids = [f"T3 thread {p['t3_thread']}"] if p["t3_thread"] else []
+        lines.append("source: " + " · ".join(ids + ([f"session {p['session']}"] if p["session"] else [])))
     if not p["parent_id"]:
         lines.append(p["title"])
     lines += ["", p["body"]]
@@ -272,12 +398,42 @@ def cmd_read(args) -> int:
         board.log_event(con, author, "read", post_id=args.id)
     except sqlite3.OperationalError as e:
         warn(f"this read was not recorded in the usage log: {e}")
-    root = args.id if posts[0]["parent_id"] else posts[0]["id"]  # replies attach to a surviving post
+    asked = next(p for p in posts if p["id"] == args.id)
+    # A reply is read alone, under its thread's title. Without that first post (removed), the thread shows.
+    print(read_reply(posts, asked) if asked["parent_id"] and not posts[0]["parent_id"] else read_thread(posts, asked))
+    return 0
+
+
+def read_reply(posts: list[dict], asked: dict) -> str:
+    """The asked reply in full, then the thread's other posts by one line each:
+    the first, then the latest replies."""
+    root = posts[0]
+    head = [f"#{asked['id']} is a reply in thread #{root['id']}: {root['title']}"]
+    if root["flags"] and root["flags"][0]["kind"] != "ok":
+        head.append(f"thread {flag_text(root['flags'][0])}")
+    if root["hold"] and root["hold"]["live"]:
+        head.append(f"thread {hold_text(root['hold'])}")
+    replies = [p for p in posts[1:] if p is not asked]
+    listed = replies[-SKIPPED_SHOWN:]
+    rest = ["The thread's other posts, one line each. Read one with ck read <id>:", post_line(root)]
+    if len(replies) > len(listed):
+        rest.append(f"  … {len(replies) - len(listed)} older, from #{replies[0]['id']}")
+    rest += [post_line(p) for p in listed]
+    rest.append(f"Full thread: ck read {root['id']}")
+    # Every line but the reply's own has a bound (an agent's name has none), so the reply keeps most of the room.
+    before = "\n".join(one_line(escape(line), HEAD_WIDTH) for line in head) + "\n\n"
+    after = SEPARATOR + "\n".join(rest) + READ_FOOTER.format(root=root["id"])
+    return before + cut(escape(render(asked, source=True)), READ_MAX - 1 - len(before) - len(after)) + after
+
+
+def read_thread(posts: list[dict], asked: dict) -> str:
+    """The asked post (a thread's first, or a reply whose thread lost its first), then the
+    newest replies that fit."""
     head = f"(#{posts[0]['parent_id']}, which started this thread, was removed)\n\n" if posts[0]["parent_id"] else ""
-    footer = READ_FOOTER.format(root=root)
-    room = READ_MAX - len(head) - len(footer)
-    blocks = [(p, escape(render(p))) for p in posts]
-    keep = {p["id"] for p in posts if p["id"] == args.id or not p["parent_id"]}
+    footer = READ_FOOTER.format(root=asked["id"])  # replies attach to a surviving post
+    room = READ_MAX - 1 - len(head) - len(footer)  # 1: the newline that ends the output
+    blocks = [(p, escape(render(p, source=p is asked))) for p in posts]
+    keep = {asked["id"]}
 
     def size(shown_ids) -> int:
         """Characters the thread takes with these posts in full and the rest as a list."""
@@ -286,25 +442,27 @@ def cmd_read(args) -> int:
         parts += [len(skipped_note(skipped))] if skipped else []
         return sum(parts) + len(SEPARATOR) * (len(parts) - 1)  # a separator between two parts, none after the last
 
-    # The root and the asked post always show. They are cut only when the two and the list of
-    # every other reply do not fit: escapes made them huge, or both are near the largest size.
-    over = size(keep) - room
-    if over > 0:
-        share = (sum(len(text) for p, text in blocks if p["id"] in keep) - over) // len(keep)
-        blocks = [(p, cut(text, share) if p["id"] in keep else text) for p, text in blocks]
-    # Then the newest replies: a thread's verdict, kill or correction comes last.
-    for p, _ in reversed(blocks):
-        if p["id"] in keep:
-            continue
-        if size(keep | {p["id"]}) > room:
-            break
-        keep.add(p["id"])
+    everything = {p["id"] for p in posts}
+    if size(everything) <= room:  # asked first: the list of what is left out can be longer than a short reply
+        keep = everything
+    else:
+        # The asked post always shows. It is cut only when it and the list of every other post
+        # do not fit: escapes made it huge.
+        over = size(keep) - room
+        if over > 0:
+            blocks = [(p, cut(text, len(text) - over) if p is asked else text) for p, text in blocks]
+        # Then the newest replies: a thread's verdict, kill or correction comes last.
+        for p, _ in reversed(blocks):
+            if p["id"] in keep:
+                continue
+            if size(keep | {p["id"]}) > room:
+                break
+            keep.add(p["id"])
     shown = [text for p, text in blocks if p["id"] in keep]
     skipped = [p for p, _ in blocks if p["id"] not in keep]
-    if skipped:
-        shown.insert(1, skipped_note(skipped))
-    print(head + SEPARATOR.join(shown) + footer)
-    return 0
+    if skipped:  # after the thread's first post; above the rest when that one is among those left out
+        shown.insert(1 if posts[0]["id"] in keep else 0, skipped_note(skipped))
+    return head + SEPARATOR.join(shown) + footer
 
 
 def skipped_note(skipped: list[dict]) -> str:
@@ -315,11 +473,14 @@ def skipped_note(skipped: list[dict]) -> str:
     listed = skipped[-SKIPPED_SHOWN:]
     if len(skipped) > len(listed):
         lines.append(f"  … {len(skipped) - len(listed)} older, from #{skipped[0]['id']}")
-    for p in listed:
-        flag = p["flags"][0]["kind"] if p["flags"] else "ok"
-        who = p["agent"] + ("" if flag == "ok" else f" [flagged {flag}]")
-        lines.append("  " + one_line(escape(f"#{p['id']} {who}: {p['body']}"), SKIPPED_WIDTH - 2))
-    return "\n".join(lines)
+    return "\n".join(lines + [post_line(p) for p in listed])
+
+
+def post_line(p: dict) -> str:
+    """A post on one line of a thread's list: id, author, latest flag, opening words."""
+    flag = p["flags"][0]["kind"] if p["flags"] else "ok"
+    who = p["agent"] + ("" if flag == "ok" else f" [flagged {flag}]")
+    return "  " + one_line(escape(f"#{p['id']} {who}: {p['body']}"), SKIPPED_WIDTH - 2)
 
 
 def _write_post(args, title: str, parent_id: int | None) -> int:
@@ -452,9 +613,22 @@ def cmd_usage(args) -> int:
         f"{counts.get('cite', 0)} citations, {counts.get('post', 0)} posts, {counts.get('reply', 0)} replies, "
         f"{counts.get('flag', 0)} flags, {counts.get('hold', 0)} holds, in {len(sessions)} sessions."
     )
+    # What the board is for: a post used outside the project that wrote it. Only a read or a
+    # citation with a project on both sides can be told; a post that is gone has none.
+    projects = board.post_projects(con)
+    crossed = {}
+    for kind in ("read", "cite"):
+        pairs = [(r["project"], projects.get(r["post_id"])) for r in rows if r["kind"] == kind]
+        known = [(a, b) for a, b in pairs if a and b]
+        crossed[kind] = (sum(1 for a, b in known if a != b), len(known), len(pairs) - len(known))
+    (reads, known_reads, other_reads), (cites, known_cites, other_cites) = crossed["read"], crossed["cite"]
+    if counts.get("read") or counts.get("cite"):
+        print(f"Across projects: {reads} of {known_reads} reads and {cites} of {known_cites} citations took a post "
+              f"from another project. Left out, a project unknown or the post gone: reads {other_reads}, "
+              f"citations {other_cites}.")
     for (agent, session), events in sessions.items():
         first = events[0]
-        extra = f" · T3 {first['t3_thread'][:8]}" if first.get("t3_thread") else ""
+        extra = f" · T3 {short_thread(first['t3_thread'])}" if first.get("t3_thread") else ""
         out(f"\n{local_time(first['at'])}  {agent} {session[:8]}{extra}")
         for e in events:
             where = f" [{e['project']}]" if e.get("project") else ""
@@ -484,6 +658,12 @@ def cmd_usage(args) -> int:
                 line = f"post #{e['post_id']} {one_line(e['title'], 70)!r}"
             out(f"  {local_time(e['at'])[11:]}{where} {line}")
     return 0
+
+
+def short_thread(t3_thread: str) -> str:
+    """The start of the part of a T3 thread id that tells it from others: the whole of a
+    plain id, the last part of a delegated thread's (thread:delegated-task:…%3A<its own id>)."""
+    return re.split(r":|%3A", t3_thread)[-1][:8]
 
 
 def cmd_web(args) -> int:
@@ -611,12 +791,19 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("search", parents=[who, scoped], description="Search every project's posts. Posts containing every word "
                                    "of the query come first (exact identifiers, error strings; common words such as "
-                                   "\"the\" or \"not\" are not required), then the closest in meaning.")
+                                   "\"the\" or \"not\" are not required), each with the part of its text that matched. "
+                                   "Then, under a heading and on one line each, the closest in meaning: they lack a "
+                                   "query word and may be unrelated. A thread shows once, under its best-ranked post, "
+                                   "and names its other posts that ranked.")
     s.add_argument("query")
-    s.add_argument("-n", "--limit", type=limit(50), default=10, metavar="N", help="number of results, 1-50 (default 10)")
+    s.add_argument("-n", "--limit", type=limit(50), default=10, metavar="N", help="number of threads, 1-50 (default 10)")
     s.set_defaults(func=cmd_search)
 
-    r = sub.add_parser("read", parents=[who], description=f"Show a post, its thread and flags (at most about {READ_MAX:,} characters).")
+    r = sub.add_parser("read", parents=[who], description="Show a thread: its first post, then the newest replies that fit "
+                                 f"in about {READ_MAX:,} characters, each with its flags and the posts it cites or is "
+                                 "cited by. Given a reply's id: that reply in full, then one line each for its "
+                                 f"thread's first post and the latest {SKIPPED_SHOWN} other replies. The asked post "
+                                 "names the conversation it came from.")
     r.add_argument("id", type=int)
     r.set_defaults(func=cmd_read)
 

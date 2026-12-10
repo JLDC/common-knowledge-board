@@ -1,10 +1,11 @@
 """Search: exact identifiers first, cross-project paraphrases found, CPU only."""
 
+import json
 import re
 
 import pytest
 
-from ck import board, embed
+from ck import board, cli, embed
 
 from corpus import seed
 
@@ -121,14 +122,16 @@ def test_common_words_are_not_required(ck, home, embedder):
 
 def test_a_project_or_a_tag_can_be_kept_or_left_out(ck, seeded):
     out = ck("search", "sqlite", "--not-project", "backend", "-n", 50)[1]
-    assert len(ranked(out)) == 9 and "  backend · " not in out and "--not-project NAME" in out
+    assert len(ranked(out)) == 9 and " backend · " not in out and "--not-project NAME" in out
+    assert " backend · " in ck("search", "sqlite", "-n", 50)[1]
     out = ck("search", "sqlite", "--not-project", "backend", "--not-project", "research", "-n", 50)[1]
     assert len(ranked(out)) == 5
 
     ck("post", "Campaign claim about sqlite locks", "body", "-t", "camp-1")  # 19
     ck("reply", 19, "RESULT: the sqlite lock claim is dead")  # 20: a reply counts under its thread's tag
     out = ck("search", "sqlite lock", "-t", "camp-1")[1]
-    assert sorted(ranked(out)) == [19, 20]
+    found = ranked(out) + [int(i) for i in re.findall(r"^    also in this thread: #(\d+)$", out, re.M)]
+    assert sorted(found) == [19, 20] and len(ranked(out)) == 1  # one thread, so one result naming both
     assert all("tagged camp-1" in line for line in out.splitlines() if line.startswith("#"))
     left = ranked(ck("search", "sqlite lock", "--not-tag", "CAMP-1", "-n", 50)[1])
     assert len(left) == 18 and not {19, 20} & set(left)
@@ -148,13 +151,146 @@ def test_the_literal_match_folds_unicode_case(ck, home, embedder):
 
 
 def test_a_post_purged_during_a_search_is_skipped(ck, seeded, monkeypatch, home):
-    real = board.search
-    monkeypatch.setattr(board, "search", lambda *a, **k: [(999, None)] + real(*a, **k))
+    real = board.search_threads
+    monkeypatch.setattr(board, "search_threads", lambda *a, **k: [[(999, None)]] + real(*a, **k))
     code, out, _ = ck("search", "Errno 24")
     assert code == 0 and "#999" not in out
     con = board.open_board(home)
     logged = con.execute("SELECT detail FROM events WHERE kind = 'search' ORDER BY id DESC").fetchone()[0]
     assert "999" not in logged
+
+
+def test_a_thread_whose_best_post_was_purged_shows_its_next_post_where_that_belongs(ck, monkeypatch):
+    ck("post", "Feather files lose the pandas index", "Call reset_index() before writing.")
+    ck("post", "Arrow notes", "Nothing on the query here.")
+    ck("post", "Parquet keeps the index", "pandas writes it with pyarrow.")
+    # Thread 2's best post, a keyword hit, is gone; its next one matched by meaning only.
+    monkeypatch.setattr(board, "search_threads", lambda *a, **k: [[(999, "words"), (2, None)], [(3, "words")]])
+    hits, rest = ck("search", "pandas index")[1].split("\nClosest in meaning (missing one or more query words):\n")
+    assert ranked(hits) == [3] and ranked(rest) == [2]
+    # Posts that are gone make room: the thread still names those that are left, and counts no other.
+    gone = [(900 + i, "words") for i in range(cli.ALSO_SHOWN)]
+    monkeypatch.setattr(board, "search_threads", lambda *a, **k: [[(1, "words"), *gone, (2, None), (3, "words")]])
+    out = ck("search", "pandas index")[1]
+    assert ranked(out) == [1] and "\n    also in this thread: #2, #3\n" in out
+
+
+def test_a_thread_shows_once_and_names_its_other_posts(ck, home):
+    ck("post", "Tiler answers 400 above zoom 18", "render_tiles.py is broken.")  # 1
+    ck("reply", 1, "Tiler answers 400 again at zoom 19.")  # 2
+    ck("reply", 1, "Not the zoom: Tiler answers 400 without an Authorization header.")  # 3
+    ck("post", "Tiler pagination stops at page 500", "Past it Tiler answers 400 as well.")  # 4
+    ck("flag", 2, "wrong", "see #3")
+    out = ck("search", "tiler 400")[1]
+    best = ranked(out)
+    assert len(best) == 2 and 4 in best  # two threads
+    also = re.search(r"^    also in this thread: (.*)$", out, re.M).group(1)
+    assert sorted(best + [int(i) for i in re.findall(r"#(\d+)", also)]) == [1, 2, 3, 4]
+    assert "#2 [flagged wrong]" in also or re.search(r"^#2  .* · flagged wrong by user", out, re.M)
+    con = board.open_board(home)
+    logged = con.execute("SELECT detail FROM events WHERE kind = 'search' ORDER BY id DESC").fetchone()[0]
+    assert sorted(json.loads(logged)) == [1, 2, 3, 4]  # the log holds every post a search named
+    # -n counts threads, and a thread names at most ALSO_SHOWN other posts.
+    for i in range(cli.ALSO_SHOWN + 2):
+        ck("reply", 4, f"Tiler answers 400 at page {501 + i}.")
+    out = ck("search", "tiler 400 page", "-n", 1)[1]
+    assert len(ranked(out)) == 1 and "Closest in meaning" not in out
+    also = re.search(r"^    also in this thread: (.*)$", out, re.M).group(1)
+    assert len(re.findall(r"#\d+", also)) == cli.ALSO_SHOWN and also.endswith(" (+2 more)")
+
+
+def test_a_keyword_hit_shows_the_part_of_the_body_that_matched(ck):
+    filler = "Read the access logs, grouped them by endpoint, dropped the health checks. " * 8
+    ck("post", "Request latency notebook", filler + "Then the parser raised UnicodeDecodeError on day three. " + filler)
+    lines = ck("search", "UnicodeDecodeError")[1].splitlines()
+    assert lines[0].startswith("#1  ") and lines[0].endswith("contains the query")
+    assert lines[2].startswith("    …") and "raised UnicodeDecodeError on day three" in lines[2]
+    assert len(lines[2]) <= 4 + cli.SNIPPET_MAX
+    # Words found in the title leave the body's opening.
+    assert ck("search", "latency notebook")[1].splitlines()[2].startswith("    Read the access logs, grouped")
+    # The query as typed shows, not an earlier word that the stemmer takes for the same.
+    ck("post", "Queue notes", "A failed retry stays listed. " + filler + "The queue logs retries two hours later.")
+    lines = ck("search", "retries")[1].splitlines()
+    assert lines[0].endswith("contains the query") and "The queue logs retries two hours later." in lines[2]
+    # A long token beside the words does not push them out of the line.
+    ck("post", "Signed link", "The link " + "k" * 300 + " expired, so the needle was lost downstream of it.")
+    lines = ck("search", "needle downstream")[1].splitlines()
+    assert lines[0].endswith("has every word") and "so the needle was lost downstream of it." in lines[2]
+    assert len(lines[2]) <= 4 + cli.SNIPPET_MAX
+    # Folding a character can lengthen it: the line is still cut around the query.
+    ck("post", "Street names", "Die Straße heißt " + "ẞ" * 400 + " und endet am FLUSSUFER dort.")
+    assert "und endet am FLUSSUFER dort." in ck("search", "flussufer")[1].splitlines()[2]
+
+
+def test_a_keyword_hits_line_keeps_its_width_and_what_the_body_holds(ck, home):
+    # Characters that mark a match, now or before, are the body's own when it holds them.
+    body = "\x02 Icon: \x01  marks \x02 stay as written."
+    ck("post", "Glyph topic", body)
+    assert ck("search", "topic")[1].splitlines()[2] == "    \\x02 Icon: \\x01  marks \\x02 stay as written."
+    part, (start, end) = board.snippets(board.open_board(home), "marks icon", [1])[1]
+    assert part == body and part[start:end] == "Icon"
+    # A control character prints as four: the line keeps its width, and the match.
+    colored = "\x1b[32mok\x1b[0m " * 23
+    ck("post", "Colored log", colored + "beginneedle " + colored)
+    for query, match in (("beginneedle", "contains the query"), ("log beginneedle", "has every word")):
+        lines = ck("search", query)[1].splitlines()
+        assert lines[0].endswith(match) and "beginneedle" in lines[2] and len(lines[2]) <= 4 + cli.SNIPPET_MAX
+    # Room is kept for an … only where the line is cut.
+    for letter, length in (("p", cli.SNIPPET_MAX - 1), ("q", cli.SNIPPET_MAX), ("r", cli.SNIPPET_MAX + 1)):
+        ck("post", f"A run of {letter}", letter * length)
+    assert ck("search", "p" * (cli.SNIPPET_MAX - 1))[1].splitlines()[2] == "    " + "p" * (cli.SNIPPET_MAX - 1)
+    assert ck("search", "q" * cli.SNIPPET_MAX)[1].splitlines()[2] == "    " + "q" * cli.SNIPPET_MAX
+    assert ck("search", "r" * (cli.SNIPPET_MAX + 1))[1].splitlines()[2] == "    " + "r" * (cli.SNIPPET_MAX - 1) + "…"
+    ck("post", "Tail", "w" * 300 + "-zenith")
+    line = ck("search", "zenith")[1].splitlines()[2]
+    assert line.startswith("    …w") and line.endswith("w-zenith") and len(line) == 4 + cli.SNIPPET_MAX
+    ck("post", "Tail that fills the line", "x-" + "s" * (cli.SNIPPET_MAX - 1))
+    assert ck("search", "s" * (cli.SNIPPET_MAX - 1))[1].splitlines()[2] == "    …" + "s" * (cli.SNIPPET_MAX - 1)
+
+
+def test_a_keyword_hits_line_holds_the_whole_match_whatever_lies_inside_or_before_it(ck, home):
+    # An identifier of two words is one match, though the body has a mark's character between them.
+    body = "alpha\x02 beta-" + "x" * 250
+    ck("post", "Two words", body)
+    assert board.snippets(board.open_board(home), "alpha_beta", [1])[1] == (body, (0, len("alpha\x02 beta")))
+    lines = ck("search", "alpha_beta")[1].splitlines()
+    assert lines[0].endswith("has every word")
+    assert lines[2] == "    " + ("alpha\\x02 beta-" + "x" * 250)[: cli.SNIPPET_MAX - 1] + "…"
+    # The index gives no text, or text with parts missing, for a body that holds a NUL: its opening shows.
+    ck("post", "Raster check", "-", stdin="\x00hello")
+    assert ck("search", "raster")[1].splitlines()[2] == "    \\x00hello"
+    ck("post", "Split in two", "-", stdin="first\x00second needle here")
+    lines = ck("search", "here needle")[1].splitlines()
+    assert lines[0].endswith("has every word") and lines[2] == "    first\\x00second needle here"
+    assert ck("search", "second needle")[1].splitlines()[2] == "    first\\x00second needle here"
+
+
+def test_posts_without_the_query_words_are_one_line_each_under_a_heading(ck, seeded):
+    lines = ck("search", "kokoro text to speech")[1].splitlines()
+    assert lines[0] == "No post contains every word of the query. Closest in meaning (may be unrelated):"
+    assert all(re.match(r"#\d+ · [\w-]+ · just now · \S", line) for line in lines[1:11]) and lines[11] == ""
+    assert ck("search", "kokoro", "-p", "backend")[1].startswith("No post here contains every word of the query. ")
+    assert ck("search", "kokoro", "-p", "no-such-project")[1].startswith("No posts match.\n")
+    hits, rest = ck("search", "Errno 24")[1].split("\nClosest in meaning (missing one or more query words):\n")
+    assert ranked(hits) == [seeded["OSError: [Errno 24] Too many open files with one DB connection per thread"]]
+    assert len(hits.splitlines()) == 3 and len(ranked(rest)) == 9
+
+
+def test_a_reply_that_is_found_shows_its_threads_flag(ck):
+    ck("post", "Notes from the storage migration", "Moved the archive to the new disk.")
+    ck("reply", 1, "Feather files lose the pandas index unless reset_index() runs before writing.")
+    ck("post", "Geocoding API answers HTTP 429 after a burst", "Back off with jitter.")
+    ck("flag", 1, "dead", "not reproducible on pandas 3")
+    ck("hold", 2)
+    line = ck("search", "reset_index")[1].splitlines()[0]  # by keyword
+    assert line.startswith("#2  reply to #1 · ")
+    assert " · contains the query · thread flagged dead by user just now: not reproducible on pandas 3 · held by " in line
+    out = ck("search", "dataframe row labels vanish after saving to an arrow file", "-n", 1)[1]  # by meaning
+    line = out.splitlines()[1]
+    assert line.startswith("#2 · in #1 · ") and " · just now · thread flagged dead · held · " in line
+    assert line.endswith(" · re: Notes from the storage migration — Feather files lose the pandas index unless reset_index() "
+                         "runs before writing.")
+    assert "also #1 [flagged dead]" in line  # the thread's first post ranked too
 
 
 def test_search_works_on_keywords_alone_without_the_model(ck, seeded, monkeypatch):
