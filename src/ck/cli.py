@@ -1177,7 +1177,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-n", "--limit", type=limit(50), default=10, metavar="N", help="number of threads, 1-50 (default 10)")
     s.set_defaults(func=cmd_search)
 
-    r = sub.add_parser("read", parents=[who], description="Show a thread: its first post, then the newest replies that fit "
+    r = sub.add_parser("read", aliases=["show"], parents=[who], description="Show a thread: its first post, then the newest replies that fit "
                                  f"in about {READ_MAX:,} characters, each with its flags and the posts it cites or is "
                                  "cited by. Given a reply's id: that reply in full, then one line each for its "
                                  f"thread's first post and the latest {SKIPPED_SHOWN} other replies. The asked post "

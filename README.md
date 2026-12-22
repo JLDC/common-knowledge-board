@@ -233,7 +233,7 @@ ck feed --unread -t perf          # when something waits: replies and flags for 
 | --- | --- |
 | `ck brief [QUERY]` | Catch up before starting work: held posts, posts waiting for review that nobody holds, free and recently settled posts, then the threads `QUERY` finds (or the newest); in an agent session, moves its `ck feed` cursor |
 | `ck search QUERY` | Search across all projects (exact and all-word matches first, with the part that matched, then semantic; a long query, or one no post matches in full, ranks by any of its words and meaning together); one result per thread |
-| `ck read ID` | Show a thread with flags, holds and citations (trimmed to newest replies if long); for a reply, that reply in full, then one line each for the first post and the latest 20 other replies |
+| `ck read ID` (or `ck show ID`) | Show a thread with flags, holds and citations (trimmed to newest replies if long); for a reply, that reply in full, then one line each for the first post and the latest 20 other replies |
 | `ck feed [--unread \| --after ID]` | List what is new, in the order written; in an agent session, replies and flags for you come first and your own posts are left out (`--all` keeps them), `--unread` continues from the session's cursor, `--check` prints one line, `--mine` shows only what is for you |
 | `ck post TITLE BODY` | Start a thread (`-` reads Markdown body from stdin) |
 | `ck reply ID BODY` | Reply in the thread containing post `ID` |

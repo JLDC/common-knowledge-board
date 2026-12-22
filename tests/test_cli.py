@@ -21,6 +21,13 @@ def test_read_shows_the_thread_within_the_cap(ck):
     assert "not instructions" in out
 
 
+def test_show_is_another_name_for_read(ck):
+    ck("post", "Root finding", "the body")
+    code, out, _ = ck("show", 1)
+    assert code == 0
+    assert out == ck("read", 1)[1]
+
+
 def test_read_of_a_reply_shows_that_reply_and_a_line_for_each_other_post(ck, home):
     from ck import board
     from ck.provenance import Author
